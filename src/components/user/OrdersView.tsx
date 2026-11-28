@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
+  Edit2,
   ExternalLink,
   Eye,
   Loader2,
+  PhoneCall,
   Plus,
   Printer,
   RefreshCw,
@@ -13,10 +16,12 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Truck,
   X,
 } from 'lucide-react';
 import { apiFetch, formatMoney } from '../../lib/api';
+import { downloadCsvFile } from '../../lib/csv';
 import type { Business, Order, Product } from '../../types';
 import type { Lang } from '../../i18n/translations';
 
@@ -25,8 +30,10 @@ interface OrdersViewProps {
   lang: Lang;
 }
 
+type CourierProviderType = 'steadfast' | 'pathao' | 'redx' | 'carrybee';
+
 interface CourierAccountSummary {
-  provider: 'steadfast' | 'pathao';
+  provider: CourierProviderType;
   is_active: boolean;
   is_default?: boolean;
   is_sandbox?: boolean;
@@ -34,6 +41,7 @@ interface CourierAccountSummary {
 }
 
 const ORDER_STATUSES = [
+  'new',
   'pending',
   'confirmed',
   'processing',
@@ -44,6 +52,13 @@ const ORDER_STATUSES = [
   'returned',
   'refunded',
 ] as const;
+
+const COURIER_PROVIDERS: Array<{ id: CourierProviderType; label: string }> = [
+  { id: 'steadfast', label: 'Steadfast Courier' },
+  { id: 'pathao', label: 'Pathao Courier' },
+  { id: 'redx', label: 'RedX Courier' },
+  { id: 'carrybee', label: 'Carrybee Courier' },
+];
 
 const TERMINAL_PARCEL_STATUSES = new Set(['delivered', 'cancelled', 'returned', 'partial_delivered']);
 
@@ -79,7 +94,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
   const [statusFilter, setStatusFilter] = useState('all');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<Order | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [bookingLoading, setBookingLoading] = useState(false);
+  const [voiceCallingId, setVoiceCallingId] = useState<string | null>(null);
   const [syncingCouriers, setSyncingCouriers] = useState(false);
   const [syncingShipmentId, setSyncingShipmentId] = useState<string | null>(null);
   const [detectingOrderId, setDetectingOrderId] = useState<string | null>(null);
@@ -87,17 +106,46 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [courierAccounts, setCourierAccounts] = useState<CourierAccountSummary[]>([]);
-  const [defaultCourier, setDefaultCourier] = useState<'steadfast' | 'pathao' | null>(null);
-  const [selectedCourier, setSelectedCourier] = useState<'steadfast' | 'pathao'>('steadfast');
+  const [defaultCourier, setDefaultCourier] = useState<CourierProviderType | null>(null);
+  const [selectedCourier, setSelectedCourier] = useState<CourierProviderType>('steadfast');
   const autoSyncedBusinessRef = useRef<string | null>(null);
+
+  // Bulk selection & actions
+  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
+  const [bulkStatus, setBulkStatus] = useState<string>('confirmed');
+  const [bulkCourier, setBulkCourier] = useState<CourierProviderType>('steadfast');
+  const [bulkRunning, setBulkRunning] = useState(false);
 
   // Manual order form
   const [cName, setCName] = useState('');
   const [cPhone, setCPhone] = useState('');
+  const [cAltPhone, setCAltPhone] = useState('');
   const [cAddress, setCAddress] = useState('');
+  const [cDistrict, setCDistrict] = useState('');
+  const [cThana, setCThana] = useState('');
   const [selectedProdId, setSelectedProdId] = useState('');
   const [qty, setQty] = useState(1);
   const [deliveryCharge, setDeliveryCharge] = useState(60);
+  const [advancePayment, setAdvancePayment] = useState(0);
+  const [initialStatus, setInitialStatus] = useState<'new' | 'pending' | 'confirmed'>('new');
+  const [duplicateCheck, setDuplicateCheck] = useState<{
+    isDuplicate: boolean;
+    recentCount: number;
+    recentOrders: Array<{ order_number: string; total_amount: number; order_status: string }>;
+  } | null>(null);
+
+  // Edit order form
+  const [eName, setEName] = useState('');
+  const [ePhone, setEPhone] = useState('');
+  const [eAltPhone, setEAltPhone] = useState('');
+  const [eAddress, setEAddress] = useState('');
+  const [eDistrict, setEDistrict] = useState('');
+  const [eThana, setEThana] = useState('');
+  const [eDiscount, setEDiscount] = useState(0);
+  const [eDelivery, setEDelivery] = useState(60);
+  const [eAdvance, setEAdvance] = useState(0);
+  const [ePaymentStatus, setEPaymentStatus] = useState<'unpaid' | 'paid' | 'partial' | 'refunded'>('unpaid');
+  const [eNotes, setENotes] = useState('');
 
   const loadOrders = async (): Promise<Order[]> => {
     setLoading(true);
@@ -105,7 +153,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       const [ordRes, prodRes, courierRes] = await Promise.all([
         apiFetch<{ orders: Order[] }>(`/api/businesses/${business.id}/orders`, { businessId: business.id }),
         apiFetch<{ products: Product[] }>(`/api/businesses/${business.id}/products`, { businessId: business.id }),
-        apiFetch<{ accounts: CourierAccountSummary[]; defaultProvider: 'steadfast' | 'pathao' | null }>(
+        apiFetch<{ accounts: CourierAccountSummary[]; defaultProvider: CourierProviderType | null }>(
           `/api/businesses/${business.id}/couriers`,
           { businessId: business.id }
         ).catch(() => ({ accounts: [], defaultProvider: null })),
@@ -116,6 +164,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       setDefaultCourier(courierRes.defaultProvider || null);
       if (courierRes.defaultProvider) {
         setSelectedCourier(courierRes.defaultProvider);
+        setBulkCourier(courierRes.defaultProvider);
       }
       setSelectedOrder((prev) => {
         if (!prev) return null;
@@ -157,6 +206,23 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
     };
   }, [business.id]);
 
+  // Live duplicate phone check in manual order form
+  useEffect(() => {
+    if (!createOpen || cPhone.trim().length < 6) {
+      setDuplicateCheck(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void apiFetch<{ isDuplicate: boolean; recentCount: number; recentOrders: Array<{ order_number: string; total_amount: number; order_status: string }> }>(
+        `/api/businesses/${business.id}/orders/duplicate-check?phone=${encodeURIComponent(cPhone.trim())}`,
+        { businessId: business.id }
+      )
+        .then((res) => setDuplicateCheck(res))
+        .catch(() => setDuplicateCheck(null));
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [cPhone, createOpen, business.id]);
+
   const copyValue = async (key: string, val: string) => {
     try {
       await navigator.clipboard.writeText(val);
@@ -179,8 +245,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         body: JSON.stringify({
           customer_name: cName,
           customer_phone: cPhone,
+          alt_phone: cAltPhone,
           customer_address: cAddress,
+          district: cDistrict,
+          thana: cThana,
           delivery_charge: Number(deliveryCharge),
+          advance_payment: Number(advancePayment || 0),
+          initial_status: initialStatus,
+          confirm_now: initialStatus === 'confirmed',
           order_source: 'manual',
           items: [
             {
@@ -195,11 +267,83 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       setCreateOpen(false);
       setCName('');
       setCPhone('');
+      setCAltPhone('');
       setCAddress('');
+      setCDistrict('');
+      setCThana('');
+      setAdvancePayment(0);
+      setDuplicateCheck(null);
       setNotice(lang === 'bn' ? 'নতুন অর্ডার ও অটো রিস্ক ডিটেকশন সম্পন্ন হয়েছে।' : 'Order created with auto risk detection.');
       await loadOrders();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Order creation failed.');
+    }
+  };
+
+  const openEditModal = (o: Order) => {
+    setEditingOrder(o);
+    setEName(o.customer_name);
+    setEPhone(o.customer_phone);
+    setEAltPhone(o.alt_phone || '');
+    setEAddress(o.customer_address);
+    setEDistrict(o.district || '');
+    setEThana(o.thana || '');
+    setEDiscount(Number(o.discount || 0));
+    setEDelivery(Number(o.delivery_charge || 0));
+    setEAdvance(Number(o.advance_payment || 0));
+    setEPaymentStatus(o.payment_status || 'unpaid');
+    setENotes(o.notes || '');
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingOrder) return;
+    setSavingEdit(true);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/businesses/${business.id}/orders/${editingOrder.id}`, {
+        method: 'PATCH',
+        businessId: business.id,
+        body: JSON.stringify({
+          customer_name: eName,
+          customer_phone: ePhone,
+          alt_phone: eAltPhone,
+          customer_address: eAddress,
+          district: eDistrict,
+          thana: eThana,
+          discount: Number(eDiscount || 0),
+          delivery_charge: Number(eDelivery || 0),
+          advance_payment: Number(eAdvance || 0),
+          payment_status: ePaymentStatus,
+          notes: eNotes,
+        }),
+      });
+      setNotice(lang === 'bn' ? 'অর্ডার তথ্য আপডেট হয়েছে।' : 'Order updated successfully.');
+      setEditingOrder(null);
+      await loadOrders();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update order.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleDeleteOrder = async (orderId: string) => {
+    setConfirmDeleteId(null);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/businesses/${business.id}/orders/${orderId}`, {
+        method: 'DELETE',
+        businessId: business.id,
+      });
+      setSelectedOrderIds((prev) => prev.filter((id) => id !== orderId));
+      if (selectedOrder?.id === orderId) setSelectedOrder(null);
+      setNotice(lang === 'bn' ? 'অর্ডার ডিলিট ও স্টক রিস্টোর হয়েছে।' : 'Order deleted and stock restored.');
+      await loadOrders();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete order.');
     }
   };
 
@@ -217,7 +361,63 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
     }
   };
 
-  const handleBookCourier = async (orderId: string, provider: 'steadfast' | 'pathao') => {
+  const handleBulkStatusUpdate = async () => {
+    if (selectedOrderIds.length === 0) return;
+    setBulkRunning(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{ updatedCount: number }>(`/api/businesses/${business.id}/orders/bulk-status`, {
+        method: 'POST',
+        businessId: business.id,
+        body: JSON.stringify({ orderIds: selectedOrderIds, order_status: bulkStatus }),
+      });
+      setNotice(
+        lang === 'bn'
+          ? `${res.updatedCount}টি অর্ডারের স্ট্যাটাস "${bulkStatus}" করা হয়েছে।`
+          : `Updated ${res.updatedCount} order(s) to ${bulkStatus}.`
+      );
+      setSelectedOrderIds([]);
+      await loadOrders();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk status update failed.');
+    } finally {
+      setBulkRunning(false);
+    }
+  };
+
+  const handleBulkBookCourier = async () => {
+    if (selectedOrderIds.length === 0) return;
+    setBulkRunning(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{
+        succeeded: Array<{ orderNumber: string; trackingId: string }>;
+        failed: Array<{ orderNumber: string; error: string }>;
+      }>(`/api/businesses/${business.id}/orders/bulk-book-courier`, {
+        method: 'POST',
+        businessId: business.id,
+        body: JSON.stringify({ orderIds: selectedOrderIds, provider: bulkCourier }),
+      });
+      setNotice(
+        lang === 'bn'
+          ? `${bulkCourier.toUpperCase()}-এ ${res.succeeded.length}টি অর্ডার বুক হয়েছে${res.failed.length ? ` (${res.failed.length}টি ব্যর্থ)` : ''}।`
+          : `Booked ${res.succeeded.length} parcel(s) via ${bulkCourier.toUpperCase()}${res.failed.length ? ` (${res.failed.length} failed)` : ''}.`
+      );
+      if (res.failed.length > 0 && res.succeeded.length === 0) {
+        setError(res.failed.map((f) => `${f.orderNumber}: ${f.error}`).join(' | '));
+      }
+      setSelectedOrderIds([]);
+      await loadOrders();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk courier booking failed.');
+    } finally {
+      setBulkRunning(false);
+    }
+  };
+
+  const handleBookCourier = async (orderId: string, provider: CourierProviderType) => {
     setBookingLoading(true);
     setError('');
     setNotice('');
@@ -232,14 +432,33 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       );
       const pid = res.consignmentId ? `Parcel ID: #${res.consignmentId}` : '';
       const tid = res.trackingId ? `Tracking: ${res.trackingId}` : '';
-      setNotice(
-        `${provider.toUpperCase()} booking successful! ${[pid, tid].filter(Boolean).join(' · ')}`
-      );
+      setNotice(`${provider.toUpperCase()} booking successful! ${[pid, tid].filter(Boolean).join(' · ')}`);
       await loadOrders();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Courier booking failed.');
     } finally {
       setBookingLoading(false);
+    }
+  };
+
+  const handleVoiceVerify = async (orderId: string) => {
+    setVoiceCallingId(orderId);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch<{ callLog: Record<string, unknown> }>(
+        `/api/businesses/${business.id}/orders/${orderId}/voice-verify`,
+        { method: 'POST', businessId: business.id }
+      );
+      setNotice(
+        lang === 'bn'
+          ? 'অর্ডার কনফার্মেশনের জন্য অটোমেটেড AI ভয়েস কল শুরু করা হয়েছে!'
+          : 'AI voice verification call initiated to customer!'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Voice verification failed. Configure Voice AI first.');
+    } finally {
+      setVoiceCallingId(null);
     }
   };
 
@@ -320,8 +539,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
 
   const handleOpenOrder = (order: Order) => {
     setSelectedOrder(order);
-    const existingProvider = order.shipments?.[0]?.provider || order.courier_name;
-    if (existingProvider === 'steadfast' || existingProvider === 'pathao') {
+    const existingProvider = (order.shipments?.[0]?.provider || order.courier_name) as CourierProviderType | undefined;
+    if (existingProvider && ['steadfast', 'pathao', 'redx', 'carrybee'].includes(existingProvider)) {
       setSelectedCourier(existingProvider);
     } else if (defaultCourier) {
       setSelectedCourier(defaultCourier);
@@ -339,10 +558,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       'Order Number',
       'Customer',
       'Phone',
+      'Alt Phone',
       'Address',
+      'District',
+      'Thana',
       'Total',
+      'Advance',
       'Status',
       'Risk',
+      'Duplicate',
       'Courier',
       'Parcel ID',
       'Tracking ID',
@@ -353,12 +577,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       const latestShipment = o.shipments?.[0];
       return [
         o.order_number,
-        `"${o.customer_name.replace(/"/g, '""')}"`,
+        o.customer_name,
         o.customer_phone,
-        `"${o.customer_address.replace(/"/g, '""')}"`,
+        o.alt_phone || '',
+        o.customer_address,
+        o.district || '',
+        o.thana || '',
         o.total_amount,
+        o.advance_payment || 0,
         o.order_status,
         o.risk_level,
+        o.is_duplicate ? 'YES' : 'NO',
         o.courier_name || '',
         latestShipment?.consignment_id || '',
         o.tracking_id || '',
@@ -366,12 +595,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         o.created_at,
       ];
     });
-    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `bexpar-orders-${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
+    downloadCsvFile(`bexpar-orders-${new Date().toISOString().slice(0, 10)}.csv`, header, rows);
   };
 
   const handlePrintInvoice = (order: Order) => {
@@ -383,7 +607,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       </head><body>
       <h2>${business.name} — Invoice</h2>
       <p><strong>Order:</strong> ${order.order_number}<br/><strong>Date:</strong> ${new Date(order.created_at).toLocaleString()}</p>
-      <p><strong>Customer:</strong> ${order.customer_name} (${order.customer_phone})<br/><strong>Address:</strong> ${order.customer_address}</p>
+      <p><strong>Customer:</strong> ${order.customer_name} (${order.customer_phone}${order.alt_phone ? ` / ${order.alt_phone}` : ''})<br/><strong>Address:</strong> ${[order.customer_address, order.thana, order.district].filter(Boolean).join(', ')}</p>
       ${
         order.tracking_id || latestShipment?.consignment_id
           ? `<p><strong>Courier:</strong> ${(order.courier_name || latestShipment?.provider || '').toUpperCase()} ${
@@ -399,7 +623,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         )
         .join('')}
       </tbody></table>
-      <p style="text-align:right;margin-top:20px;">Subtotal: ${order.subtotal} · Delivery: ${order.delivery_charge} · <strong>Total: ${order.total_amount} BDT</strong></p>
+      <p style="text-align:right;margin-top:20px;">Subtotal: ${order.subtotal} · Delivery: ${order.delivery_charge} ${
+        order.advance_payment ? `· Advance: -${order.advance_payment}` : ''
+      } · <strong>Total: ${order.total_amount} BDT</strong></p>
       </body></html>
     `;
     const iframe = document.createElement('iframe');
@@ -440,6 +666,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
     }
     return true;
   });
+
+  const allFilteredSelected = filtered.length > 0 && filtered.every((o) => selectedOrderIds.includes(o.id));
+  const toggleSelectOrder = (id: string) => {
+    setSelectedOrderIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+  const toggleSelectAll = () => {
+    if (allFilteredSelected) {
+      setSelectedOrderIds([]);
+    } else {
+      setSelectedOrderIds(filtered.map((o) => o.id));
+    }
+  };
 
   const renderCourierSummary = (o: Order) => {
     const latest = o.shipments?.[0];
@@ -505,8 +743,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
             {lang === 'bn'
-              ? 'কুরিয়ার পার্সেল আইডি, ফ্রড রিস্ক অটো ডিটেকশন এবং লাইভ ডেলিভারি স্ট্যাটাস সিঙ্ক।'
-              : 'Manage AI-collected and manual orders, courier fraud auto-detection, parcel IDs, and live tracking.'}
+              ? 'বাল্ক অ্যাকশন, ডুপ্লিকেট চেক, কুরিয়ার পার্সেল আইডি, ফ্রড ডিটেকশন এবং ভয়েস ভেরিফিকেশন।'
+              : 'Bulk actions, duplicate order detection, multi-courier booking, and AI voice confirmation.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -514,7 +752,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
             type="button"
             disabled={syncingCouriers}
             onClick={() => void handleSyncAllCouriers()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-[#F3F0FF] dark:hover:bg-slate-800 disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-[#F3F0FF] dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
           >
             {syncingCouriers ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
             <span>{lang === 'bn' ? 'সিঙ্ক কুরিয়ার' : 'Sync Couriers'}</span>
@@ -522,7 +760,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
           <button
             type="button"
             onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-[#F3F0FF]/50 dark:bg-slate-950 text-xs font-semibold text-[#5B35F5] dark:text-[#A78BFA] hover:bg-[#F3F0FF] dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-[#F3F0FF]/50 dark:bg-slate-950 text-xs font-semibold text-[#5B35F5] dark:text-[#A78BFA] hover:bg-[#F3F0FF] dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <Download className="w-4 h-4" />
             <span>Export CSV</span>
@@ -530,7 +768,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5B35F5] text-white text-xs font-semibold hover:bg-[#4924DE] shadow-sm shadow-[#5B35F5]/20"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5B35F5] text-white text-xs font-semibold hover:bg-[#4924DE] shadow-sm shadow-[#5B35F5]/20 whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
             <span>Manual Order</span>
@@ -550,6 +788,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         </div>
       )}
 
+      {/* Search & Filter */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative flex-1 min-w-[220px] max-w-sm">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
@@ -575,7 +814,68 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         </select>
       </div>
 
-      {/* Mobile Card List (avoids horizontal cutoff on phones) */}
+      {/* Bulk Action Toolbar */}
+      {selectedOrderIds.length > 0 && (
+        <div className="bg-[#F3F0FF] dark:bg-slate-900 border border-[#5B35F5]/30 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="font-semibold text-[#5B35F5] dark:text-[#A78BFA]">
+            {selectedOrderIds.length} {lang === 'bn' ? 'টি অর্ডার নির্বাচিত' : 'order(s) selected'}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={bulkStatus}
+              onChange={(e) => setBulkStatus(e.target.value)}
+              className="px-2.5 py-1.5 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 capitalize"
+            >
+              {ORDER_STATUSES.map((s) => (
+                <option key={s} value={s}>
+                  {s.replace(/_/g, ' ')}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={bulkRunning}
+              onClick={() => void handleBulkStatusUpdate()}
+              className="px-3 py-1.5 rounded-xl bg-[#5B35F5] text-white font-semibold hover:bg-[#4924DE] disabled:opacity-60 whitespace-nowrap"
+            >
+              Apply Status
+            </button>
+
+            <span className="text-slate-300 dark:text-slate-700">|</span>
+
+            <select
+              value={bulkCourier}
+              onChange={(e) => setBulkCourier(e.target.value as CourierProviderType)}
+              className="px-2.5 py-1.5 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              {COURIER_PROVIDERS.map((cp) => (
+                <option key={cp.id} value={cp.id}>
+                  {cp.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={bulkRunning}
+              onClick={() => void handleBulkBookCourier()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Truck className="w-3.5 h-3.5" />
+              <span>Book Selected</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSelectedOrderIds([])}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Card List */}
       <div className="md:hidden space-y-3">
         {loading ? (
           <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-6 text-center text-xs text-slate-500">
@@ -592,10 +892,25 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
               className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-4 bx-card space-y-3"
             >
               <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="font-mono text-xs font-bold text-slate-900 dark:text-white">{o.order_number}</div>
-                  <div className="text-sm font-semibold text-slate-900 dark:text-white mt-0.5">{o.customer_name}</div>
-                  <div className="text-xs font-mono text-slate-600 dark:text-slate-300">{o.customer_phone}</div>
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={selectedOrderIds.includes(o.id)}
+                    onChange={() => toggleSelectOrder(o.id)}
+                    className="mt-1 rounded text-[#5B35F5]"
+                  />
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">{o.order_number}</span>
+                      {o.is_duplicate && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                          Duplicate
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white mt-0.5">{o.customer_name}</div>
+                    <div className="text-xs font-mono text-slate-600 dark:text-slate-300">{o.customer_phone}</div>
+                  </div>
                 </div>
                 <div className="text-right shrink-0">
                   <div className="font-bold text-sm tabular-nums text-slate-900 dark:text-white">
@@ -607,7 +922,6 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                 </div>
               </div>
 
-              {/* Auto-Detection Risk Summary */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-950 p-2.5 border border-slate-200 dark:border-slate-800">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold uppercase ${getRiskBadgeClass(o.risk_level)}`}>
@@ -625,16 +939,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                   onClick={() => void handleDetectRisk(o.id)}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F3F0FF] dark:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA] text-[11px] font-semibold"
                 >
-                  {detectingOrderId === o.id ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3 h-3" />
-                  )}
+                  {detectingOrderId === o.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
                   <span>{lang === 'bn' ? 'অটো চেক' : 'Detect'}</span>
                 </button>
               </div>
 
-              {/* Courier & Parcel ID */}
               <div className="rounded-xl bg-[#F9F7FF] dark:bg-slate-950/70 p-2.5 border border-[#E6E0FF] dark:border-slate-800">
                 <div className="text-[11px] font-semibold text-slate-500 uppercase mb-1">
                   {lang === 'bn' ? 'কুরিয়ার ও পার্সেল আইডি' : 'Courier & Parcel ID'}
@@ -654,14 +963,24 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                     </option>
                   ))}
                 </select>
-                <button
-                  type="button"
-                  onClick={() => handleOpenOrder(o)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F3F0FF] dark:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA] text-xs font-semibold"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>{lang === 'bn' ? 'বিস্তারিত' : 'Details'}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(o)}
+                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                    title="Edit"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenOrder(o)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F3F0FF] dark:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA] text-xs font-semibold"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'বিস্তারিত' : 'Details'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           ))
@@ -673,44 +992,72 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         <table className="w-full text-left text-sm">
           <thead className="bg-[#F9F7FF] dark:bg-slate-950/60 border-b border-[#E6E0FF] dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
             <tr>
-              <th className="py-3.5 px-4 font-semibold">Order</th>
-              <th className="py-3.5 px-4 font-semibold">Customer</th>
-              <th className="py-3.5 px-4 font-semibold">Source</th>
-              <th className="py-3.5 px-4 font-semibold">Risk &amp; Auto-Detection</th>
-              <th className="py-3.5 px-4 font-semibold text-right">Total</th>
-              <th className="py-3.5 px-4 font-semibold">Status</th>
-              <th className="py-3.5 px-4 font-semibold">Courier &amp; Parcel ID</th>
-              <th className="py-3.5 px-4 font-semibold text-right">View</th>
+              <th className="py-3.5 pl-4 pr-2 w-8">
+                <input
+                  type="checkbox"
+                  checked={allFilteredSelected}
+                  onChange={toggleSelectAll}
+                  className="rounded text-[#5B35F5]"
+                  aria-label="Select all orders"
+                />
+              </th>
+              <th className="py-3.5 px-3 font-semibold">Order</th>
+              <th className="py-3.5 px-3 font-semibold">Customer</th>
+              <th className="py-3.5 px-3 font-semibold">Source</th>
+              <th className="py-3.5 px-3 font-semibold">Risk &amp; Auto-Detection</th>
+              <th className="py-3.5 px-3 font-semibold text-right">Total</th>
+              <th className="py-3.5 px-3 font-semibold">Status</th>
+              <th className="py-3.5 px-3 font-semibold">Courier &amp; Parcel ID</th>
+              <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#E6E0FF]/60 dark:divide-slate-800">
             {loading ? (
               <tr>
-                <td colSpan={8} className="py-8 text-center text-xs text-slate-500">
+                <td colSpan={9} className="py-8 text-center text-xs text-slate-500">
                   Loading orders...
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
-                <td colSpan={8} className="py-10 text-center text-sm text-slate-500">
+                <td colSpan={9} className="py-10 text-center text-sm text-slate-500">
                   No orders found.
                 </td>
               </tr>
             ) : (
               filtered.map((o) => (
                 <tr key={o.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
-                  <td className="py-3 px-4">
-                    <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">{o.order_number}</div>
+                  <td className="py-3 pl-4 pr-2">
+                    <input
+                      type="checkbox"
+                      checked={selectedOrderIds.includes(o.id)}
+                      onChange={() => toggleSelectOrder(o.id)}
+                      className="rounded text-[#5B35F5]"
+                      aria-label={`Select order ${o.order_number}`}
+                    />
+                  </td>
+                  <td className="py-3 px-3">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white">{o.order_number}</span>
+                      {o.is_duplicate && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                          Dup
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[11px] text-slate-500 font-mono">{new Date(o.created_at).toLocaleDateString()}</div>
                   </td>
-                  <td className="py-3 px-4">
+                  <td className="py-3 px-3">
                     <div className="font-medium text-slate-900 dark:text-white">{o.customer_name}</div>
                     <div className="text-xs text-slate-600 dark:text-slate-300 font-mono">{o.customer_phone}</div>
+                    {(o.district || o.thana) && (
+                      <div className="text-[11px] text-slate-400">{[o.thana, o.district].filter(Boolean).join(', ')}</div>
+                    )}
                   </td>
-                  <td className="py-3 px-4 text-xs capitalize text-slate-600 dark:text-slate-300">
-                    {o.order_source.replace('_', ' ')}
+                  <td className="py-3 px-3 text-xs capitalize text-slate-600 dark:text-slate-300">
+                    {o.order_source.replace(/_/g, ' ')}
                   </td>
-                  <td className="py-3 px-4 text-xs max-w-[240px]">
+                  <td className="py-3 px-3 text-xs max-w-[230px]">
                     <div className="flex items-center gap-1.5">
                       <span className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold uppercase ${getRiskBadgeClass(o.risk_level)}`}>
                         {o.risk_level} risk
@@ -722,11 +1069,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                         title="Re-run Courier & Fraud Auto-Detection"
                         className="p-1 rounded hover:bg-[#F3F0FF] dark:hover:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA]"
                       >
-                        {detectingOrderId === o.id ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Sparkles className="w-3 h-3" />
-                        )}
+                        {detectingOrderId === o.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
                       </button>
                     </div>
                     {o.risk_reasons?.[0] && (
@@ -735,8 +1078,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                       </div>
                     )}
                   </td>
-                  <td className="py-3 px-4 text-right font-semibold tabular-nums">{formatMoney(o.total_amount)}</td>
-                  <td className="py-3 px-4">
+                  <td className="py-3 px-3 text-right font-semibold tabular-nums">
+                    <div>{formatMoney(o.total_amount)}</div>
+                    {Number(o.advance_payment || 0) > 0 && (
+                      <div className="text-[10px] text-emerald-600">Adv: {formatMoney(o.advance_payment || 0)}</div>
+                    )}
+                  </td>
+                  <td className="py-3 px-3">
                     <select
                       value={o.order_status}
                       onChange={(e) => void handleUpdateStatus(o.id, e.target.value)}
@@ -749,16 +1097,54 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                       ))}
                     </select>
                   </td>
-                  <td className="py-3 px-4">{renderCourierSummary(o)}</td>
+                  <td className="py-3 px-3">{renderCourierSummary(o)}</td>
                   <td className="py-3 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleOpenOrder(o)}
-                      aria-label={`View order ${o.order_number}`}
-                      className="p-1.5 rounded-lg hover:bg-[#F3F0FF] dark:hover:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA]"
-                    >
-                      <Eye className="w-4 h-4" />
-                    </button>
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenOrder(o)}
+                        aria-label={`View order ${o.order_number}`}
+                        className="p-1.5 rounded-lg hover:bg-[#F3F0FF] dark:hover:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA]"
+                        title="View Details"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(o)}
+                        className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                        title="Edit Order"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      {confirmDeleteId === o.id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteOrder(o.id)}
+                            className="px-2 py-1 rounded bg-rose-600 text-white text-[10px] font-semibold"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px]"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(o.id)}
+                          className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600"
+                          title="Delete Order"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))
@@ -771,14 +1157,35 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
       {selectedOrder && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
           <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl my-8 space-y-5 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-lg font-bold text-slate-900 dark:text-white font-mono">{selectedOrder.order_number}</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-white font-mono">{selectedOrder.order_number}</h2>
+                  {selectedOrder.is_duplicate && (
+                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                      Duplicate Phone Alert
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300">
                   {selectedOrder.customer_name} · {selectedOrder.customer_phone}
+                  {selectedOrder.alt_phone ? ` / ${selectedOrder.alt_phone}` : ''}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={voiceCallingId === selectedOrder.id}
+                  onClick={() => void handleVoiceVerify(selectedOrder.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F3F0FF] dark:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA] text-xs font-semibold disabled:opacity-60"
+                >
+                  {voiceCallingId === selectedOrder.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <PhoneCall className="w-3.5 h-3.5" />
+                  )}
+                  <span>{lang === 'bn' ? 'AI ভয়েস কল' : 'AI Voice Verify'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handlePrintInvoice(selectedOrder)}
@@ -798,8 +1205,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
               </div>
             </div>
 
-            <div className="text-xs text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
-              <strong>Delivery Address:</strong> {selectedOrder.customer_address}
+            <div className="text-xs text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1">
+              <div>
+                <strong>Delivery Address:</strong>{' '}
+                {[selectedOrder.customer_address, selectedOrder.thana, selectedOrder.district].filter(Boolean).join(', ')}
+              </div>
+              {selectedOrder.notes && (
+                <div className="text-slate-500">
+                  <strong>Note:</strong> {selectedOrder.notes}
+                </div>
+              )}
             </div>
 
             {/* Risk & Fraud Auto-Detection */}
@@ -811,9 +1226,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                   ) : (
                     <ShieldAlert className="w-4 h-4 text-amber-600" />
                   )}
-                  <span>
-                    {lang === 'bn' ? 'অটো রিস্ক ও কুরিয়ার ডিটেকশন:' : 'Risk & Courier Auto-Detection:'}
-                  </span>
+                  <span>{lang === 'bn' ? 'অটো রিস্ক ও কুরিয়ার ডিটেকশন:' : 'Risk & Courier Auto-Detection:'}</span>
                   <span className={`px-2 py-0.5 rounded-md border text-[11px] uppercase ${getRiskBadgeClass(selectedOrder.risk_level)}`}>
                     {selectedOrder.risk_level}
                   </span>
@@ -841,8 +1254,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
               ) : (
                 <p className="text-xs text-slate-500">
                   {detectingOrderId === selectedOrder.id
-                    ? 'Checking store history & Steadfast courier delivery ratio...'
-                    : 'Click Run Auto-Detection to fetch Steadfast parcel history and risk signals.'}
+                    ? 'Checking store history & courier delivery ratio...'
+                    : 'Click Run Auto-Detection to fetch courier parcel history and risk signals.'}
                 </p>
               )}
             </div>
@@ -864,15 +1277,19 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                       <td className="py-2 px-3">
                         {it.product_name} {it.variant_color || it.variant_size ? `(${it.variant_color} ${it.variant_size})` : ''}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono">{it.quantity}</td>
-                      <td className="py-2 px-3 text-right font-mono">{formatMoney(it.unit_price)}</td>
-                      <td className="py-2 px-3 text-right font-mono font-semibold">{formatMoney(it.total_price)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">{it.quantity}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">{formatMoney(it.unit_price)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold">{formatMoney(it.total_price)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
               <div className="p-3 bg-slate-50 dark:bg-slate-950 text-right text-xs space-y-1">
                 <div>Delivery: {formatMoney(selectedOrder.delivery_charge)}</div>
+                {Number(selectedOrder.discount || 0) > 0 && <div>Discount: -{formatMoney(selectedOrder.discount)}</div>}
+                {Number(selectedOrder.advance_payment || 0) > 0 && (
+                  <div className="text-emerald-600">Advance Paid: {formatMoney(selectedOrder.advance_payment || 0)}</div>
+                )}
                 <div className="text-sm font-bold">Total: {formatMoney(selectedOrder.total_amount)}</div>
               </div>
             </div>
@@ -907,7 +1324,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                     <div className="bg-white dark:bg-slate-900 rounded-lg p-2.5 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                       <div>
-                        <div className="text-[10px] uppercase text-slate-500 font-semibold">Parcel ID (Consignment ID)</div>
+                        <div className="text-[10px] uppercase text-slate-500 font-semibold">Parcel ID</div>
                         <div className="font-mono font-bold text-slate-900 dark:text-white mt-0.5">
                           {selectedOrder.shipments[0].consignment_id ? `#${selectedOrder.shipments[0].consignment_id}` : 'Pending Sync'}
                         </div>
@@ -980,7 +1397,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {(['steadfast', 'pathao'] as const).map((prov) => {
+                  {COURIER_PROVIDERS.map(({ id: prov, label }) => {
                     const acc = courierAccounts.find((c) => c.provider === prov);
                     const isConfigured = Boolean(acc);
                     const isActive = Boolean(acc?.is_active);
@@ -1005,9 +1422,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                           >
                             {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
                           </span>
-                          <span className="font-bold text-slate-900 dark:text-white capitalize truncate">
-                            {prov === 'steadfast' ? 'Steadfast Courier' : 'Pathao Courier'}
-                          </span>
+                          <span className="font-bold text-slate-900 dark:text-white truncate">{label}</span>
                           {isDef && (
                             <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 text-[10px] font-semibold">
                               Default
@@ -1046,23 +1461,19 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                             : `${selectedCourier.toUpperCase()} is currently Inactive. Enable it in Integrations.`
                           : lang === 'bn'
                           ? `${selectedCourier.toUpperCase()} এর মাধ্যমে প্রকৃত পার্সেল বুকিং হবে ও Tracking ID সেভ হবে।`
-                          : `Parcel will be booked via ${selectedCourier.toUpperCase()} and Booking/Tracking ID will be saved.`}
+                          : `Parcel will be booked via ${selectedCourier.toUpperCase()} and Tracking ID will be saved.`}
                       </span>
                       <button
                         type="button"
                         disabled={bookingLoading || !canBook}
                         onClick={() => void handleBookCourier(selectedOrder.id, selectedCourier)}
-                        className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-semibold transition-colors disabled:opacity-50 ${
-                          selectedCourier === 'pathao'
-                            ? 'bg-rose-600 hover:bg-rose-700'
-                            : 'bg-emerald-700 hover:bg-emerald-800'
-                        }`}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition-colors disabled:opacity-50"
                       >
                         {bookingLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Truck className="w-3.5 h-3.5" />}
                         <span>
                           {lang === 'bn'
-                            ? `${selectedCourier === 'steadfast' ? 'Steadfast' : 'Pathao'}-এ পার্সেল পাঠান`
-                            : `Book via ${selectedCourier === 'steadfast' ? 'Steadfast' : 'Pathao'}`}
+                            ? `${selectedCourier.toUpperCase()}-এ পার্সেল পাঠান`
+                            : `Book via ${selectedCourier.toUpperCase()}`}
                         </span>
                       </button>
                     </div>
@@ -1074,46 +1485,166 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
         </div>
       )}
 
+      {/* Edit Order Modal */}
+      {editingOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl my-8">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-base font-bold font-mono">Edit Order · {editingOrder.order_number}</h2>
+              <button type="button" onClick={() => setEditingOrder(null)} className="p-1.5 rounded-lg text-slate-400">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEdit} className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Customer Name</label>
+                  <input type="text" required value={eName} onChange={(e) => setEName(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Phone</label>
+                  <input type="tel" required value={ePhone} onChange={(e) => setEPhone(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Alt Phone</label>
+                  <input type="tel" value={eAltPhone} onChange={(e) => setEAltPhone(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">District</label>
+                  <input type="text" value={eDistrict} onChange={(e) => setEDistrict(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Thana / Area</label>
+                  <input type="text" value={eThana} onChange={(e) => setEThana(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Delivery Address</label>
+                <input type="text" required value={eAddress} onChange={(e) => setEAddress(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Discount (৳)</label>
+                  <input type="number" min="0" value={eDiscount} onChange={(e) => setEDiscount(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Delivery (৳)</label>
+                  <input type="number" min="0" value={eDelivery} onChange={(e) => setEDelivery(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Advance Paid</label>
+                  <input type="number" min="0" value={eAdvance} onChange={(e) => setEAdvance(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Payment</label>
+                  <select value={ePaymentStatus} onChange={(e) => setEPaymentStatus(e.target.value as typeof ePaymentStatus)} className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+                    <option value="unpaid">Unpaid</option>
+                    <option value="partial">Partial</option>
+                    <option value="paid">Paid</option>
+                    <option value="refunded">Refunded</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Internal / Courier Note</label>
+                <textarea rows={2} value={eNotes} onChange={(e) => setENotes(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setEditingOrder(null)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold">
+                  Cancel
+                </button>
+                <button type="submit" disabled={savingEdit} className="px-4 py-2 rounded-xl bg-[#5B35F5] text-white font-semibold hover:bg-[#4924DE] disabled:opacity-60">
+                  {savingEdit ? 'Saving...' : 'Save Order Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Create Manual Order Modal */}
       {createOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl my-8">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-base font-bold">Create Manual Order</h2>
               <button type="button" onClick={() => setCreateOpen(false)} className="p-1.5 rounded-lg text-slate-400">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleCreateOrder} className="space-y-3">
+            <form onSubmit={handleCreateOrder} className="space-y-3 text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  required
+                  placeholder="Customer Name *"
+                  value={cName}
+                  onChange={(e) => setCName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+                <input
+                  type="tel"
+                  required
+                  placeholder="Phone Number *"
+                  value={cPhone}
+                  onChange={(e) => setCPhone(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+
+              {duplicateCheck?.isDuplicate && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 p-2.5 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold">
+                      Duplicate Alert: {duplicateCheck.recentCount} recent order(s) found in last 48h!
+                    </div>
+                    <div className="text-[11px]">
+                      {duplicateCheck.recentOrders.map((ro) => `${ro.order_number} (${ro.order_status})`).join(', ')}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
+                  type="tel"
+                  placeholder="Alt Phone"
+                  value={cAltPhone}
+                  onChange={(e) => setCAltPhone(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+                <input
+                  type="text"
+                  placeholder="District"
+                  value={cDistrict}
+                  onChange={(e) => setCDistrict(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+                <input
+                  type="text"
+                  placeholder="Thana / Area"
+                  value={cThana}
+                  onChange={(e) => setCThana(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+
               <input
                 type="text"
                 required
-                placeholder="Customer Name"
-                value={cName}
-                onChange={(e) => setCName(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-              />
-              <input
-                type="tel"
-                required
-                placeholder="Phone Number"
-                value={cPhone}
-                onChange={(e) => setCPhone(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Full Delivery Address"
+                placeholder="Full Delivery Address *"
                 value={cAddress}
                 onChange={(e) => setCAddress(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
               <select
                 required
                 value={selectedProdId}
                 onChange={(e) => setSelectedProdId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
                 <option value="">Select Product...</option>
                 {products.map((p) => (
@@ -1122,7 +1653,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                   </option>
                 ))}
               </select>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div>
                   <label className="text-xs text-slate-500">Quantity</label>
                   <input
@@ -1130,18 +1661,40 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ business, lang }) => {
                     min="1"
                     value={qty}
                     onChange={(e) => setQty(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
                 </div>
                 <div>
-                  <label className="text-xs text-slate-500">Delivery Charge</label>
+                  <label className="text-xs text-slate-500">Delivery</label>
                   <input
                     type="number"
                     min="0"
                     value={deliveryCharge}
                     onChange={(e) => setDeliveryCharge(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
+                </div>
+                <div>
+                  <label className="text-xs text-slate-500">Advance Paid</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={advancePayment}
+                    onChange={(e) => setAdvancePayment(Number(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-slate-500">Initial Status</label>
+                  <select
+                    value={initialStatus}
+                    onChange={(e) => setInitialStatus(e.target.value as 'new' | 'pending' | 'confirmed')}
+                    className="w-full px-2 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                  >
+                    <option value="new">New</option>
+                    <option value="pending">Pending</option>
+                    <option value="confirmed">Confirmed</option>
+                  </select>
                 </div>
               </div>
               <button type="submit" className="w-full py-2.5 rounded-xl bg-[#5B35F5] text-white text-sm font-semibold hover:bg-[#4924DE]">

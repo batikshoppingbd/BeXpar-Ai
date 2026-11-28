@@ -436,6 +436,7 @@ RETURN STRICT JSON ONLY matching this schema:
             order_source: 'ai_agent',
             risk_level: risk.riskLevel,
             risk_reasons: risk.reasons,
+            is_duplicate: risk.isDuplicate,
           })
           .select('*')
           .single();

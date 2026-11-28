@@ -144,7 +144,7 @@ export interface AdminAiProvider {
   id: string;
   slug: string;
   name: string;
-  provider_type: 'gemini' | 'openai' | 'deepseek' | 'custom';
+  provider_type: 'gemini' | 'openai' | 'deepseek' | 'groq' | 'custom';
   base_url: string;
   is_active: boolean;
   priority: number;

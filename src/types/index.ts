@@ -52,6 +52,7 @@ export interface SubscriptionPlan {
   currency: string;
   coin_allocation: number;
   max_products: number;
+  max_orders?: number;
   max_staff: number;
   max_channels: number;
   ai_usage_limit: number;
@@ -96,6 +97,26 @@ export interface Business {
   memberPermissions?: Record<string, boolean>;
 }
 
+export interface ProductVariant {
+  id: string;
+  product_id: string;
+  sku: string;
+  color: string;
+  size: string;
+  price_override?: number | null;
+  stock_quantity: number;
+  is_active?: boolean;
+}
+
+export interface ProductCategory {
+  id: string;
+  business_id: string;
+  name: string;
+  slug: string;
+  description?: string;
+  created_at?: string;
+}
+
 export interface Product {
   id: string;
   business_id: string;
@@ -114,6 +135,11 @@ export interface Product {
   is_featured: boolean;
   primary_image_url: string;
   images?: Array<{ id: string; image_url: string; display_order: number }>;
+  variants?: ProductVariant[];
+  purchased?: number;
+  sold?: number;
+  returned?: number;
+  damaged?: number;
   created_at: string;
 }
 
@@ -131,6 +157,8 @@ export interface Customer {
   total_spent: number;
   cancelled_orders: number;
   returned_orders: number;
+  is_blacklisted?: boolean;
+  blacklist_reason?: string;
   last_order_at?: string;
   created_at: string;
 }
@@ -156,17 +184,33 @@ export interface Order {
   conversation_id?: string;
   customer_name: string;
   customer_phone: string;
+  alt_phone?: string;
   customer_address: string;
+  district?: string;
+  thana?: string;
   subtotal: number;
   discount: number;
   delivery_charge: number;
+  advance_payment?: number;
   total_amount: number;
   payment_method: string;
   payment_status: 'unpaid' | 'paid' | 'partial' | 'refunded';
-  order_status: 'pending' | 'confirmed' | 'processing' | 'ready_to_ship' | 'shipped' | 'delivered' | 'cancelled' | 'returned' | 'refunded';
-  order_source: 'facebook' | 'instagram' | 'whatsapp' | 'manual' | 'ai_agent';
+  order_status:
+    | 'new'
+    | 'pending'
+    | 'confirmed'
+    | 'processing'
+    | 'ready_to_ship'
+    | 'shipped'
+    | 'delivered'
+    | 'cancelled'
+    | 'returned'
+    | 'refunded';
+  order_source: 'facebook' | 'instagram' | 'whatsapp' | 'manual' | 'ai_agent' | 'website' | 'woocommerce' | 'shopify' | 'landing_page';
   courier_name?: string;
   tracking_id?: string;
+  assigned_staff_id?: string | null;
+  is_duplicate?: boolean;
   risk_level: 'low' | 'medium' | 'high';
   risk_reasons: string[];
   risk_notes?: string;
@@ -217,4 +261,138 @@ export interface Message {
   metadata?: Record<string, unknown>;
   attachments?: Array<{ id: string; file_url: string; file_type: string; file_name?: string; file_size?: number }>;
   created_at: string;
+}
+
+export interface Supplier {
+  id: string;
+  business_id: string;
+  name: string;
+  phone: string;
+  email: string;
+  company: string;
+  address: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface InventoryMovement {
+  id: string;
+  business_id: string;
+  product_id: string;
+  movement_type: 'purchase' | 'sale' | 'return' | 'damage' | 'adjustment';
+  quantity_change: number;
+  stock_before: number;
+  stock_after: number;
+  reference_type?: string;
+  reference_id?: string;
+  note?: string;
+  created_at: string;
+  product?: { id?: string; name: string; sku: string };
+}
+
+export interface AccountingEntry {
+  id: string;
+  business_id: string;
+  entry_type: 'income' | 'expense';
+  category: string;
+  title: string;
+  amount: number;
+  paid_amount: number;
+  payment_status: 'paid' | 'partial' | 'due';
+  payment_method: string;
+  entry_date: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface SmsConfig {
+  id?: string;
+  business_id?: string;
+  provider: 'bulksmsbd' | 'greenweb' | 'sslwireless' | 'twilio' | 'custom_http';
+  sender_id: string;
+  api_url: string;
+  is_active: boolean;
+  auto_send_on_order: boolean;
+  balance_cache?: string;
+  has_api_key?: boolean;
+  has_api_secret?: boolean;
+}
+
+export interface SmsTemplate {
+  id?: string;
+  event_key: string;
+  title: string;
+  body: string;
+  is_active: boolean;
+}
+
+export interface VoiceCallConfig {
+  id?: string;
+  business_id?: string;
+  provider: 'twilio' | 'custom_webhook';
+  caller_id: string;
+  api_url: string;
+  account_sid: string;
+  is_active: boolean;
+  auto_call_new_orders: boolean;
+  max_retries: number;
+  call_language: 'bn' | 'en';
+  script_template: string;
+  has_auth_token?: boolean;
+}
+
+export interface StoreIntegration {
+  id?: string;
+  platform: 'woocommerce' | 'shopify' | 'custom_website';
+  store_name: string;
+  store_url: string;
+  is_active: boolean;
+  sync_orders: boolean;
+  sync_products: boolean;
+  last_synced_at?: string;
+  has_consumer_key?: boolean;
+  has_consumer_secret?: boolean;
+  has_webhook_secret?: boolean;
+  webhook_url?: string;
+}
+
+export interface LandingPageItem {
+  id: string;
+  business_id: string;
+  slug: string;
+  title: string;
+  template_key: 'single_product' | 'flash_sale' | 'combo_offer';
+  custom_domain?: string;
+  product_id?: string | null;
+  hero_title: string;
+  hero_subtitle: string;
+  cta_text: string;
+  price_display: number;
+  discount_price_display?: number | null;
+  delivery_inside_dhaka: number;
+  delivery_outside_dhaka: number;
+  gallery_urls: string[];
+  sections: Array<{ id: string; type: string; title: string; content: string; enabled: boolean }>;
+  pixel_id?: string;
+  capi_enabled: boolean;
+  is_published: boolean;
+  views_count: number;
+  orders_count: number;
+  product?: { id: string; name: string; regular_price: number; discount_price?: number | null; primary_image_url?: string };
+  created_at: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  business_id: string;
+  user_id?: string;
+  subject: string;
+  category: string;
+  priority: 'low' | 'normal' | 'high' | 'urgent';
+  status: 'open' | 'in_progress' | 'resolved' | 'closed';
+  message: string;
+  admin_reply?: string;
+  replied_at?: string;
+  created_at: string;
+  business?: { name?: string };
 }

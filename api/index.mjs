@@ -627,17 +627,19 @@ function requireBusinessAccess(permissionKey) {
         req.memberPermissions = { inbox: true, orders: true, products: true, customers: true, analytics: true, settings: true };
         return next();
       }
-      const { data: biz } = await admin.from("businesses").select("id, owner_id, status").eq("id", businessId).maybeSingle();
+      const { data: biz } = await admin.from("businesses").select("id, name, owner_id, status, subscription_plan:subscription_plans(*)").eq("id", businessId).maybeSingle();
       if (!biz) {
         return res.status(404).json({ error: "Business not found." });
       }
       if (biz.status !== "active") {
         return res.status(403).json({ error: `Business account is ${biz.status}.` });
       }
+      const businessRecord = biz;
       if (biz.owner_id === req.user.id) {
         req.businessId = businessId;
         req.businessRole = "business_owner";
         req.memberPermissions = { inbox: true, orders: true, products: true, customers: true, analytics: true, settings: true };
+        req.business = businessRecord;
         return next();
       }
       const { data: member } = await admin.from("business_members").select("role, permissions, status").eq("business_id", businessId).eq("user_id", req.user.id).maybeSingle();
@@ -651,6 +653,7 @@ function requireBusinessAccess(permissionKey) {
       req.businessId = businessId;
       req.businessRole = member.role;
       req.memberPermissions = perms;
+      req.business = businessRecord;
       next();
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : "Authorization error" });
@@ -694,6 +697,71 @@ function rateLimit(maxRequests, windowMs) {
   };
 }
 
+// server/services/urlSafety.ts
+import dns from "dns/promises";
+import net from "net";
+var PRIVATE_HOST_NAMES = /* @__PURE__ */ new Set(["localhost", "localhost.localdomain", "metadata.google.internal", "metadata"]);
+function isPrivateIpv4(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+function isPrivateIpv6(ip) {
+  const norm = ip.toLowerCase();
+  if (norm === "::1" || norm === "::" || norm.startsWith("fe80:") || norm.startsWith("fc") || norm.startsWith("fd")) {
+    return true;
+  }
+  if (norm.startsWith("::ffff:")) {
+    return isPrivateIpv4(norm.slice(7));
+  }
+  return false;
+}
+async function assertSafeOutboundUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid URL format.");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Only http and https URLs are permitted.");
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!hostname || PRIVATE_HOST_NAMES.has(hostname) || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
+    throw new Error("Private or internal network addresses are blocked.");
+  }
+  const ipType = net.isIP(hostname);
+  if (ipType === 4 && isPrivateIpv4(hostname)) {
+    throw new Error("Private IPv4 addresses are blocked.");
+  }
+  if (ipType === 6 && isPrivateIpv6(hostname)) {
+    throw new Error("Private IPv6 addresses are blocked.");
+  }
+  if (ipType === 0) {
+    try {
+      const resolved = await dns.lookup(hostname, { all: true });
+      for (const addr of resolved) {
+        if (addr.family === 4 && isPrivateIpv4(addr.address) || addr.family === 6 && isPrivateIpv6(addr.address)) {
+          throw new Error("Hostname resolves to a blocked internal network address.");
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("blocked")) throw err;
+    }
+  }
+  return parsed.toString();
+}
+function escapeHtml(val) {
+  return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
 // server/services/courierService.ts
 function isMissingIsDefaultColumn(err) {
   const msg = String(err?.message || "").toLowerCase();
@@ -705,7 +773,7 @@ async function getFallbackDefaultCourier(businessId) {
     const { data } = await admin.from("ai_settings").select("order_collection_rules").eq("business_id", businessId).maybeSingle();
     const rules = data?.order_collection_rules && typeof data.order_collection_rules === "object" ? data.order_collection_rules : {};
     const val = String(rules.default_courier || "");
-    return val === "steadfast" || val === "pathao" ? val : null;
+    return val === "steadfast" || val === "pathao" || val === "redx" || val === "carrybee" ? val : null;
   } catch {
     return null;
   }
@@ -736,6 +804,7 @@ function toSafeCourierAccount(row, fallbackDefault) {
     client_id: String(row.client_id || ""),
     username: String(row.username || ""),
     store_id: String(row.store_id || ""),
+    api_url: String(row.api_url || ""),
     is_sandbox: Boolean(row.is_sandbox),
     is_active: Boolean(row.is_active),
     is_default: isDefault,
@@ -775,8 +844,8 @@ async function getBusinessCourierOverview(businessId) {
 async function saveBusinessCourierAccount(businessId, input) {
   const admin = getSupabaseAdmin();
   const prov = String(input.provider || "").trim();
-  if (prov !== "steadfast" && prov !== "pathao") {
-    throw new Error("Valid courier provider (steadfast or pathao) is required.");
+  if (!["steadfast", "pathao", "redx", "carrybee"].includes(prov)) {
+    throw new Error("Valid courier provider (steadfast, pathao, redx, or carrybee) is required.");
   }
   const { data: existing } = await admin.from("courier_accounts").select("*").eq("business_id", businessId).eq("provider", prov).maybeSingle();
   const { data: allExisting } = await admin.from("courier_accounts").select("id, provider, is_active").eq("business_id", businessId);
@@ -785,6 +854,18 @@ async function saveBusinessCourierAccount(businessId, input) {
     const hasSec = Boolean(String(input.secret_key || "").trim() || existing?.secret_key_encrypted);
     if (!hasKey || !hasSec) {
       throw new Error("Steadfast API Key and Secret Key are required.");
+    }
+  } else if (prov === "redx") {
+    const hasToken = Boolean(String(input.api_key || "").trim() || existing?.api_key_encrypted);
+    if (!hasToken) {
+      throw new Error("RedX Bearer Access Token is required.");
+    }
+  } else if (prov === "carrybee") {
+    const cid = input.client_id !== void 0 ? String(input.client_id || "").trim() : String(existing?.client_id || "");
+    const csec = Boolean(String(input.client_secret || "").trim() || existing?.client_secret_encrypted);
+    const store = input.store_id !== void 0 ? String(input.store_id || "").trim() : String(existing?.store_id || "");
+    if (!cid || !csec || !store) {
+      throw new Error("Carrybee Client ID, Client Secret, and Store ID are required.");
     }
   } else {
     const cid = input.client_id !== void 0 ? String(input.client_id || "").trim() : String(existing?.client_id || "");
@@ -796,17 +877,26 @@ async function saveBusinessCourierAccount(businessId, input) {
       throw new Error("Pathao Client ID, Client Secret, Username, Password, and Store ID are required.");
     }
   }
+  const labelByProvider = {
+    steadfast: "Steadfast Courier",
+    pathao: "Pathao Courier",
+    redx: "RedX Courier",
+    carrybee: "Carrybee Courier"
+  };
   const nextActive = input.is_active !== void 0 ? Boolean(input.is_active) : existing ? Boolean(existing.is_active) : true;
   const shouldBeDefault = input.is_default === true || !existing && (allExisting || []).length === 0 && nextActive;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const basePayload = {
     business_id: businessId,
     provider: prov,
-    label: input.label ? String(input.label).trim() : prov === "steadfast" ? "Steadfast Courier" : "Pathao Courier",
+    label: input.label ? String(input.label).trim() : labelByProvider[prov],
     is_sandbox: input.is_sandbox !== void 0 ? Boolean(input.is_sandbox) : Boolean(existing?.is_sandbox),
     is_active: nextActive,
     updated_at: nowIso
   };
+  if (typeof input.api_url === "string" && input.api_url.trim()) {
+    basePayload.api_url = await assertSafeOutboundUrl(input.api_url.trim());
+  }
   if (typeof input.api_key === "string" && input.api_key.trim()) {
     basePayload.api_key_encrypted = encryptSecret(input.api_key.trim());
   } else if (existing?.api_key_encrypted) {
@@ -865,18 +955,20 @@ async function revealBusinessCourierCredentials(businessId, provider) {
   }
   const fallbackDefault = account.is_default === void 0 ? await getFallbackDefaultCourier(businessId) : null;
   const isDefault = account.is_default !== void 0 ? Boolean(account.is_default) : fallbackDefault === provider;
-  if (provider === "steadfast") {
+  if (provider === "steadfast" || provider === "redx") {
     return {
-      provider: "steadfast",
+      provider,
       api_key: decryptSecret(String(account.api_key_encrypted || "")),
-      secret_key: decryptSecret(String(account.secret_key_encrypted || "")),
+      secret_key: provider === "steadfast" ? decryptSecret(String(account.secret_key_encrypted || "")) : void 0,
+      store_id: String(account.store_id || ""),
+      is_sandbox: Boolean(account.is_sandbox),
       is_active: Boolean(account.is_active),
       is_default: isDefault,
       updated_at: String(account.updated_at || "")
     };
   }
   return {
-    provider: "pathao",
+    provider,
     client_id: String(account.client_id || ""),
     client_secret: decryptSecret(String(account.client_secret_encrypted || "")),
     username: String(account.username || ""),
@@ -1051,7 +1143,7 @@ async function bookCourierParcel(params) {
     targetProvider = overview.defaultProvider || void 0;
   }
   if (!targetProvider) {
-    throw new Error("No active courier account configured. Please connect Steadfast or Pathao in Courier Settings.");
+    throw new Error("No active courier account configured. Please connect Steadfast, Pathao, RedX, or Carrybee in Courier Settings.");
   }
   const { data: account, error: accErr } = await admin.from("courier_accounts").select("*").eq("business_id", params.businessId).eq("provider", targetProvider).maybeSingle();
   if (accErr || !account) {
@@ -1153,6 +1245,84 @@ async function bookCourierParcel(params) {
     consignmentId = String(orderJson.data.consignment_id);
     parcelStatus = orderJson.data.order_status || "Pending";
     rawResponse = orderJson;
+  } else if (targetProvider === "redx") {
+    const token = decryptSecret(account.api_key_encrypted || "");
+    if (!token) {
+      throw new Error("RedX Bearer Access Token is required.");
+    }
+    const baseUrl = account.is_sandbox ? "https://sandbox.redx.com.bd/v1.0.0-beta" : "https://openapi.redx.com.bd/v1.0.0-beta";
+    const areaIdNum = Number(account.store_id || 1) || 1;
+    const res = await fetch(`${baseUrl}/parcel`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "API-ACCESS-TOKEN": `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        customer_name: params.recipientName,
+        customer_phone: normalizeBdPhone(params.recipientPhone) || params.recipientPhone,
+        delivery_area: params.areaName || "Dhaka",
+        delivery_area_id: areaIdNum,
+        customer_address: params.recipientAddress,
+        merchant_invoice_id: (params.orderNumber || params.orderId).slice(0, 30),
+        cash_collection_amount: Math.round(params.codAmount),
+        parcel_weight: Math.round((params.itemWeight || 0.5) * 1e3),
+        instruction: params.note || "",
+        value: Math.round(params.codAmount)
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.tracking_id) {
+      throw new Error(data.message || data.error || `RedX booking failed (HTTP ${res.status}).`);
+    }
+    trackingId = String(data.tracking_id);
+    consignmentId = String(data.tracking_id);
+    parcelStatus = "pickup-pending";
+    rawResponse = data;
+  } else if (targetProvider === "carrybee") {
+    const clientId = String(account.client_id || "");
+    const clientSecret = decryptSecret(account.client_secret_encrypted || "");
+    const clientContext = String(account.username || account.store_id || "");
+    const storeId = String(account.store_id || "");
+    if (!clientId || !clientSecret || !storeId) {
+      throw new Error("Carrybee Client ID, Client Secret, and Store ID are required.");
+    }
+    const configuredBase = String(account.api_url || "").trim();
+    const baseUrl = configuredBase ? (await assertSafeOutboundUrl(configuredBase)).replace(/\/+$/, "") : account.is_sandbox ? "https://stage-sandbox.carrybee.com" : "https://developers.carrybee.com";
+    const orderRes = await fetch(`${baseUrl}/api/v2/orders`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "Client-ID": clientId,
+        "Client-Secret": clientSecret,
+        "Client-Context": clientContext
+      },
+      body: JSON.stringify({
+        store_id: storeId,
+        merchant_order_id: (params.orderNumber || params.orderId).slice(0, 30),
+        delivery_type: 1,
+        product_type: 1,
+        recipient_name: params.recipientName,
+        recipient_phone: normalizeBdPhone(params.recipientPhone) || params.recipientPhone,
+        recipient_address: params.recipientAddress,
+        city_id: params.cityId || 14,
+        zone_id: params.zoneId || 1,
+        item_weight: Math.round((params.itemWeight || 0.5) * 1e3),
+        collectable_amount: Math.round(params.codAmount),
+        special_instruction: params.note || ""
+      })
+    });
+    const orderJson = await orderRes.json().catch(() => ({}));
+    const cid = orderJson.data?.order?.consignment_id || orderJson.data?.consignment_id;
+    if (!orderRes.ok || !cid) {
+      throw new Error(orderJson.message || `Carrybee booking failed (HTTP ${orderRes.status}).`);
+    }
+    trackingId = String(cid);
+    consignmentId = String(cid);
+    parcelStatus = orderJson.data?.order?.transfer_status || "Pending";
+    rawResponse = orderJson;
   }
   const { data: shipment, error: shipErr } = await admin.from("courier_shipments").insert({
     business_id: params.businessId,
@@ -1236,6 +1406,40 @@ async function refreshCourierTracking(businessId, shipmentId) {
         latestStatus = infoJson.data.order_status;
         rawPayload = infoJson;
       }
+    }
+  } else if (shipment.provider === "redx") {
+    const token = decryptSecret(String(acc.api_key_encrypted || ""));
+    const baseUrl = acc.is_sandbox ? "https://sandbox.redx.com.bd/v1.0.0-beta" : "https://openapi.redx.com.bd/v1.0.0-beta";
+    if (token) {
+      const infoRes = await fetch(`${baseUrl}/parcel/info/${encodeURIComponent(String(shipment.tracking_id))}`, {
+        headers: { "API-ACCESS-TOKEN": `Bearer ${token}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(5e3)
+      });
+      const infoJson = await infoRes.json().catch(() => ({}));
+      if (infoRes.ok && infoJson.parcel?.status) {
+        latestStatus = infoJson.parcel.status;
+        rawPayload = infoJson;
+      }
+    }
+  } else if (shipment.provider === "carrybee") {
+    const clientId = String(acc.client_id || "");
+    const clientSecret = decryptSecret(String(acc.client_secret_encrypted || ""));
+    const clientContext = String(acc.username || acc.store_id || "");
+    const configuredBase = String(acc.api_url || "").trim();
+    const baseUrl = configuredBase ? (await assertSafeOutboundUrl(configuredBase)).replace(/\/+$/, "") : acc.is_sandbox ? "https://stage-sandbox.carrybee.com" : "https://developers.carrybee.com";
+    const infoRes = await fetch(`${baseUrl}/api/v2/orders/${encodeURIComponent(String(shipment.consignment_id || shipment.tracking_id))}/details`, {
+      headers: {
+        "Client-ID": clientId,
+        "Client-Secret": clientSecret,
+        "Client-Context": clientContext,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(5e3)
+    });
+    const infoJson = await infoRes.json().catch(() => ({}));
+    if (infoRes.ok && infoJson.data?.transfer_status) {
+      latestStatus = infoJson.data.transfer_status;
+      rawPayload = infoJson;
     }
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -1321,6 +1525,49 @@ async function testCourierConnection(businessId, provider) {
       balance: json.current_balance ?? 0
     };
   }
+  if (provider === "redx") {
+    const token = decryptSecret(String(account.api_key_encrypted || ""));
+    if (!token) throw new Error("RedX Bearer Access Token is required.");
+    const baseUrl2 = account.is_sandbox ? "https://sandbox.redx.com.bd/v1.0.0-beta" : "https://openapi.redx.com.bd/v1.0.0-beta";
+    const res = await fetch(`${baseUrl2}/pickup/stores`, {
+      headers: { "API-ACCESS-TOKEN": `Bearer ${token}`, Accept: "application/json" }
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json.message || `RedX verification failed (HTTP ${res.status}).`);
+    }
+    const storeCount = Array.isArray(json.pickup_stores) ? json.pickup_stores.length : 0;
+    return {
+      ok: true,
+      provider: "redx",
+      message: `RedX connected! Found ${storeCount} pickup store(s).`
+    };
+  }
+  if (provider === "carrybee") {
+    const clientId2 = String(account.client_id || "");
+    const clientSecret2 = decryptSecret(String(account.client_secret_encrypted || ""));
+    const clientContext = String(account.username || account.store_id || "");
+    if (!clientId2 || !clientSecret2) throw new Error("Carrybee Client ID and Client Secret are required.");
+    const configuredBase = String(account.api_url || "").trim();
+    const baseUrl2 = configuredBase ? (await assertSafeOutboundUrl(configuredBase)).replace(/\/+$/, "") : account.is_sandbox ? "https://stage-sandbox.carrybee.com" : "https://developers.carrybee.com";
+    const res = await fetch(`${baseUrl2}/api/v2/stores`, {
+      headers: {
+        "Client-ID": clientId2,
+        "Client-Secret": clientSecret2,
+        "Client-Context": clientContext,
+        Accept: "application/json"
+      }
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json.message || `Carrybee verification failed (HTTP ${res.status}).`);
+    }
+    return {
+      ok: true,
+      provider: "carrybee",
+      message: `Carrybee ${account.is_sandbox ? "Sandbox" : "Live"} API verified successfully!`
+    };
+  }
   const clientId = String(account.client_id || "");
   const clientSecret = decryptSecret(String(account.client_secret_encrypted || ""));
   const username = String(account.username || "");
@@ -1350,6 +1597,72 @@ async function testCourierConnection(businessId, provider) {
     message: `Pathao ${account.is_sandbox ? "Sandbox" : "Live"} token verified successfully!`
   };
 }
+async function bulkBookCourierParcels(businessId, orderIds, provider) {
+  const admin = getSupabaseAdmin();
+  const { data: orders } = await admin.from("orders").select("*").eq("business_id", businessId).in("id", orderIds);
+  const succeeded = [];
+  const failed = [];
+  for (const order of orders || []) {
+    try {
+      const res = await bookCourierParcel({
+        businessId,
+        orderId: order.id,
+        orderNumber: order.order_number,
+        provider,
+        recipientName: order.customer_name,
+        recipientPhone: order.customer_phone,
+        recipientAddress: [order.customer_address, order.thana, order.district].filter(Boolean).join(", "),
+        codAmount: order.payment_status === "paid" ? 0 : Math.max(0, Number(order.total_amount) - Number(order.advance_payment || 0)),
+        note: order.notes || ""
+      });
+      succeeded.push({
+        orderId: order.id,
+        orderNumber: order.order_number,
+        trackingId: res.trackingId,
+        provider: res.provider
+      });
+    } catch (err) {
+      failed.push({
+        orderId: order.id,
+        orderNumber: order.order_number,
+        error: err instanceof Error ? err.message : "Booking failed"
+      });
+    }
+  }
+  return { succeeded, failed };
+}
+async function getCourierPerformanceMetrics(businessId) {
+  const admin = getSupabaseAdmin();
+  const { data: shipments } = await admin.from("courier_shipments").select("provider, parcel_status, cod_amount").eq("business_id", businessId);
+  const byProv = /* @__PURE__ */ new Map();
+  for (const s of shipments || []) {
+    const key = String(s.provider || "unknown");
+    const cur = byProv.get(key) || {
+      provider: key,
+      totalParcels: 0,
+      delivered: 0,
+      shipped: 0,
+      returned: 0,
+      cancelled: 0,
+      totalCod: 0
+    };
+    cur.totalParcels += 1;
+    cur.totalCod += Number(s.cod_amount || 0);
+    const mapped = mapCourierStatusToOrderStatus(String(s.parcel_status || ""));
+    if (mapped === "delivered") cur.delivered += 1;
+    else if (mapped === "returned") cur.returned += 1;
+    else if (mapped === "cancelled") cur.cancelled += 1;
+    else cur.shipped += 1;
+    byProv.set(key, cur);
+  }
+  return Array.from(byProv.values()).map((r) => {
+    const completed = r.delivered + r.returned + r.cancelled;
+    return {
+      ...r,
+      deliverySuccessRate: completed > 0 ? Math.round(r.delivered / completed * 100) : r.totalParcels > 0 ? 100 : 0
+    };
+  });
+}
 
 // server/services/orderRisk.ts
 async function evaluateOrderRisk(params) {
@@ -1367,6 +1680,9 @@ async function evaluateOrderRisk(params) {
     checkSteadfastFraudByPhone(params.businessId, cleanPhone)
   ]);
   const priorOrders = (priorRes.data || []).filter((o) => !params.excludeOrderId || o.id !== params.excludeOrderId);
+  const activePriorCount = priorOrders.filter((o) => !["cancelled", "returned", "refunded"].includes(o.order_status)).length;
+  const recent24h = priorOrders.filter((o) => Date.now() - new Date(o.created_at).getTime() < 24 * 60 * 60 * 1e3);
+  const isDuplicate = recent24h.length > 0;
   if (priorOrders.length > 0) {
     const recent15Min = priorOrders.filter(
       (o) => Date.now() - new Date(o.created_at).getTime() < 15 * 60 * 1e3
@@ -1374,6 +1690,8 @@ async function evaluateOrderRisk(params) {
     if (recent15Min.length >= 1) {
       score += 2;
       reasons.push(`Repeated order attempt within 15 minutes (${recent15Min.length} prior)`);
+    } else if (isDuplicate) {
+      reasons.push(`Duplicate phone detected: ${recent24h.length} order(s) placed in last 24h`);
     }
     const cancelledCount = priorOrders.filter((o) => o.order_status === "cancelled").length;
     const returnedCount = priorOrders.filter((o) => o.order_status === "returned").length;
@@ -1416,7 +1734,7 @@ async function evaluateOrderRisk(params) {
   let riskLevel = "low";
   if (score >= 4) riskLevel = "high";
   else if (score >= 2) riskLevel = "medium";
-  return { riskLevel, reasons, courierStats };
+  return { riskLevel, reasons, isDuplicate, duplicateOrderCount: activePriorCount, courierStats };
 }
 
 // server/services/realtimeBus.ts
@@ -1875,6 +2193,14 @@ var DEFAULT_PROVIDER_ROWS = [
     base_url: "https://api.deepseek.com/v1",
     is_active: false,
     priority: 3
+  },
+  {
+    slug: "groq",
+    name: "Groq Cloud (Llama 3)",
+    provider_type: "groq",
+    base_url: "https://api.groq.com/openai/v1",
+    is_active: false,
+    priority: 4
   }
 ];
 var DEFAULT_MODEL_BY_TYPE = {
@@ -1934,6 +2260,28 @@ var DEFAULT_MODEL_BY_TYPE = {
       max_tokens: 2048
     }
   ],
+  groq: [
+    {
+      model_id: "llama-3.3-70b-versatile",
+      display_name: "Groq Llama 3.3 70B (Ultra Fast)",
+      is_default: false,
+      is_fallback: true,
+      priority: 5,
+      input_cost_per_1m: 0.59,
+      output_cost_per_1m: 0.79,
+      max_tokens: 2048
+    },
+    {
+      model_id: "llama-3.1-8b-instant",
+      display_name: "Groq Llama 3.1 8B Instant",
+      is_default: false,
+      is_fallback: true,
+      priority: 6,
+      input_cost_per_1m: 0.05,
+      output_cost_per_1m: 0.08,
+      max_tokens: 2048
+    }
+  ],
   custom: []
 };
 async function ensureDefaultAiProvidersAndModels() {
@@ -1944,6 +2292,16 @@ async function ensureDefaultAiProvidersAndModels() {
     await admin.from("ai_providers").upsert([...DEFAULT_PROVIDER_ROWS], { onConflict: "slug", ignoreDuplicates: true });
     const refreshed = await admin.from("ai_providers").select("id, slug, provider_type, is_active");
     providers = refreshed.data || [];
+  } else if (!providers.some((p) => p.slug === "groq")) {
+    const groqRow = DEFAULT_PROVIDER_ROWS.find((r) => r.slug === "groq");
+    if (groqRow) {
+      try {
+        await admin.from("ai_providers").upsert([groqRow], { onConflict: "slug", ignoreDuplicates: true });
+      } catch {
+      }
+      const refreshed = await admin.from("ai_providers").select("id, slug, provider_type, is_active");
+      if (refreshed.data) providers = refreshed.data;
+    }
   }
   const { data: existingModels } = await admin.from("ai_models").select("id, provider_id, model_id, is_default");
   const models = existingModels || [];
@@ -2193,8 +2551,9 @@ async function callSingleModel(model, params) {
     outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
   } else {
     const rawBase = params.overrideBaseUrl?.trim() || model.provider.base_url || "";
-    const baseUrl = rawBase.replace(/\/+$/, "") || (model.provider.provider_type === "deepseek" ? "https://api.deepseek.com/v1" : "https://api.openai.com/v1");
-    const res = await fetch(`${baseUrl}/chat/completions`, {
+    const candidateBase = rawBase.replace(/\/+$/, "") || (model.provider.provider_type === "deepseek" ? "https://api.deepseek.com/v1" : model.provider.provider_type === "groq" ? "https://api.groq.com/openai/v1" : "https://api.openai.com/v1");
+    const safeBase = (await assertSafeOutboundUrl(candidateBase)).replace(/\/+$/, "");
+    const res = await fetch(`${safeBase}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -2296,7 +2655,7 @@ async function testProviderConnection(providerDbId, overrides) {
   }
   const { data: providerModels } = await admin.from("ai_models").select("*").eq("provider_id", provider.id).eq("is_active", true).order("is_default", { ascending: false }).order("priority", { ascending: true }).limit(5);
   const pType = provider.provider_type;
-  const defaultCandidates = pType === "gemini" ? ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite"] : pType === "deepseek" ? ["deepseek-chat"] : ["gpt-4o-mini"];
+  const defaultCandidates = pType === "gemini" ? ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite"] : pType === "deepseek" ? ["deepseek-chat"] : pType === "groq" ? ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"] : ["gpt-4o-mini"];
   const retiredGemini = /* @__PURE__ */ new Set([
     "gemini-2.5-flash",
     "gemini-2.5-pro",
@@ -2653,7 +3012,8 @@ ${combinedLatestCustomerMsg}`;
           order_status: "pending",
           order_source: "ai_agent",
           risk_level: risk.riskLevel,
-          risk_reasons: risk.reasons
+          risk_reasons: risk.reasons,
+          is_duplicate: risk.isDuplicate
         }).select("*").single();
         if (createdOrder) {
           orderCreatedId = createdOrder.id;
@@ -3620,6 +3980,281 @@ async function getInstantAutoReplyDiagnostics(businessId, webhookUrl) {
   };
 }
 
+// server/services/automationService.ts
+var DEFAULT_SMS_TEMPLATES = [
+  {
+    event_key: "order_received",
+    title: "\u0985\u09B0\u09CD\u09A1\u09BE\u09B0 \u0997\u09CD\u09B0\u09B9\u09A3 (Order Received)",
+    body: "\u09AA\u09CD\u09B0\u09BF\u09AF\u09BC {customer_name}, {business_name}-\u098F \u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 #{order_number} (\u09F3{total_amount}) \u0997\u09C3\u09B9\u09C0\u09A4 \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u09A7\u09A8\u09CD\u09AF\u09AC\u09BE\u09A6!"
+  },
+  {
+    event_key: "confirmed",
+    title: "\u0985\u09B0\u09CD\u09A1\u09BE\u09B0 \u0995\u09A8\u09AB\u09BE\u09B0\u09CD\u09AE\u09A1 (Confirmed)",
+    body: "\u09AA\u09CD\u09B0\u09BF\u09AF\u09BC {customer_name}, \u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 #{order_number} \u0995\u09A8\u09AB\u09BE\u09B0\u09CD\u09AE \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u09B6\u09C0\u0998\u09CD\u09B0\u0987 \u09A1\u09C7\u09B2\u09BF\u09AD\u09BE\u09B0\u09BF\u09B0 \u099C\u09A8\u09CD\u09AF \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09B9\u09AC\u09C7\u0964 - {business_name}"
+  },
+  {
+    event_key: "shipped",
+    title: "\u0995\u09C1\u09B0\u09BF\u09AF\u09BC\u09BE\u09B0\u09C7 \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09B9\u09AF\u09BC\u09C7\u099B\u09C7 (Shipped)",
+    body: "\u09AA\u09CD\u09B0\u09BF\u09AF\u09BC {customer_name}, \u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 #{order_number} \u0995\u09C1\u09B0\u09BF\u09AF\u09BC\u09BE\u09B0\u09C7 \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u099F\u09CD\u09B0\u09CD\u09AF\u09BE\u0995\u09BF\u0982 \u0986\u0987\u09A1\u09BF: {tracking_id} - {business_name}"
+  },
+  {
+    event_key: "delivered",
+    title: "\u09A1\u09C7\u09B2\u09BF\u09AD\u09BE\u09B0\u09BF \u09B8\u09AE\u09CD\u09AA\u09A8\u09CD\u09A8 (Delivered)",
+    body: "\u09A7\u09A8\u09CD\u09AF\u09AC\u09BE\u09A6 {customer_name}! \u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 #{order_number} \u09A1\u09C7\u09B2\u09BF\u09AD\u09BE\u09B0\u09BF \u09B8\u09AE\u09CD\u09AA\u09A8\u09CD\u09A8 \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u0986\u09AC\u09BE\u09B0\u09CB \u0986\u09AE\u09BE\u09A6\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7\u0987 \u09A5\u09BE\u0995\u09C1\u09A8\u0964 - {business_name}"
+  },
+  {
+    event_key: "cancelled",
+    title: "\u0985\u09B0\u09CD\u09A1\u09BE\u09B0 \u09AC\u09BE\u09A4\u09BF\u09B2 (Cancelled)",
+    body: "\u09AA\u09CD\u09B0\u09BF\u09AF\u09BC {customer_name}, \u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 #{order_number} \u09AC\u09BE\u09A4\u09BF\u09B2 \u0995\u09B0\u09BE \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u0995\u09CB\u09A8\u09CB \u09B8\u09B9\u09BE\u09AF\u09BC\u09A4\u09BE\u09B0 \u099C\u09A8\u09CD\u09AF \u09AF\u09CB\u0997\u09BE\u09AF\u09CB\u0997 \u0995\u09B0\u09C1\u09A8\u0964 - {business_name}"
+  }
+];
+async function ensureDefaultSmsTemplates(businessId) {
+  const admin = getSupabaseAdmin();
+  const { data: existing } = await admin.from("sms_templates").select("*").eq("business_id", businessId);
+  if (existing && existing.length > 0) return existing;
+  const rows = DEFAULT_SMS_TEMPLATES.map((t) => ({
+    business_id: businessId,
+    event_key: t.event_key,
+    title: t.title,
+    body: t.body,
+    is_active: true
+  }));
+  await admin.from("sms_templates").upsert(rows, { onConflict: "business_id,event_key", ignoreDuplicates: true });
+  const { data: refreshed } = await admin.from("sms_templates").select("*").eq("business_id", businessId);
+  return refreshed || [];
+}
+function renderTemplateText(template, vars) {
+  return String(template || "").replace(/\{customer_name\}/g, String(vars.customer_name || "Customer")).replace(/\{order_number\}/g, String(vars.order_number || "")).replace(/\{total_amount\}/g, String(vars.total_amount ?? 0)).replace(/\{status\}/g, String(vars.status || "")).replace(/\{business_name\}/g, String(vars.business_name || "BeXpar Store")).replace(/\{tracking_id\}/g, String(vars.tracking_id || "N/A"));
+}
+async function dispatchSms(params) {
+  const admin = getSupabaseAdmin();
+  const cleanPhone = normalizeBdPhone(params.phone) || params.phone.trim();
+  if (!cleanPhone) {
+    return { ok: false, status: "failed", response: "Invalid recipient phone number." };
+  }
+  const { data: cfg } = await admin.from("sms_configs").select("*").eq("business_id", params.businessId).maybeSingle();
+  if (!cfg || !cfg.is_active) {
+    return { ok: false, status: "skipped", response: "SMS gateway is not active." };
+  }
+  const apiKey = decryptSecret(String(cfg.api_key_encrypted || ""));
+  const apiSecret = decryptSecret(String(cfg.api_secret_encrypted || ""));
+  const senderId = String(cfg.sender_id || "").trim();
+  const provider = String(cfg.provider || "bulksmsbd");
+  let ok = false;
+  let respText = "";
+  try {
+    if (provider === "bulksmsbd") {
+      const url = new URL("https://bulksmsbd.net/api/smsapi");
+      url.searchParams.set("api_key", apiKey);
+      url.searchParams.set("type", "text");
+      url.searchParams.set("number", cleanPhone.startsWith("88") ? cleanPhone : `88${cleanPhone}`);
+      url.searchParams.set("senderid", senderId);
+      url.searchParams.set("message", params.message);
+      const r = await fetch(url.toString(), { signal: AbortSignal.timeout(8e3) });
+      respText = await r.text();
+      ok = r.ok && !/"response_code"\s*:\s*10/.test(respText);
+    } else if (provider === "greenweb") {
+      const form = new URLSearchParams({
+        token: apiKey,
+        to: cleanPhone,
+        message: params.message
+      });
+      const r = await fetch("https://api.greenweb.com.bd/api.php", {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(8e3)
+      });
+      respText = await r.text();
+      ok = r.ok && /ok/i.test(respText);
+    } else if (provider === "sslwireless") {
+      const base = cfg.api_url ? await assertSafeOutboundUrl(cfg.api_url) : "https://smsplus.sslwireless.com/api/v3/send-sms";
+      const r = await fetch(base, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          api_token: apiKey,
+          sid: senderId,
+          msisdn: cleanPhone.startsWith("88") ? cleanPhone : `88${cleanPhone}`,
+          sms: params.message,
+          csms_id: `bx_${Date.now()}`
+        }),
+        signal: AbortSignal.timeout(8e3)
+      });
+      respText = await r.text();
+      ok = r.ok;
+    } else if (provider === "twilio") {
+      const accountSid = apiSecret;
+      const auth = Buffer.from(`${accountSid}:${apiKey}`).toString("base64");
+      const toNum = cleanPhone.startsWith("+") ? cleanPhone : `+88${cleanPhone}`;
+      const form = new URLSearchParams({
+        To: toNum,
+        From: senderId,
+        Body: params.message
+      });
+      const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`, {
+        method: "POST",
+        headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+        signal: AbortSignal.timeout(8e3)
+      });
+      respText = await r.text();
+      ok = r.ok;
+    } else {
+      const safeUrl = await assertSafeOutboundUrl(String(cfg.api_url || ""));
+      const r = await fetch(safeUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...apiKey ? { Authorization: `Bearer ${apiKey}` } : {}
+        },
+        body: JSON.stringify({
+          to: cleanPhone,
+          sender_id: senderId,
+          message: params.message,
+          event: params.eventKey || "custom"
+        }),
+        signal: AbortSignal.timeout(8e3)
+      });
+      respText = await r.text();
+      ok = r.ok;
+    }
+  } catch (err) {
+    ok = false;
+    respText = err instanceof Error ? err.message : "SMS request error";
+  }
+  try {
+    await admin.from("sms_logs").insert({
+      business_id: params.businessId,
+      order_id: params.orderId || null,
+      recipient_phone: cleanPhone,
+      event_key: params.eventKey || "custom",
+      message_body: params.message,
+      provider,
+      status: ok ? "sent" : "failed",
+      provider_response: respText.slice(0, 800)
+    });
+  } catch {
+  }
+  return { ok, status: ok ? "sent" : "failed", response: respText.slice(0, 500) };
+}
+async function triggerOrderEventSms(params) {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data: cfg } = await admin.from("sms_configs").select("is_active, auto_send_on_order").eq("business_id", params.businessId).maybeSingle();
+    if (!cfg || !cfg.is_active || !cfg.auto_send_on_order) return;
+    const { data: tpl } = await admin.from("sms_templates").select("body, is_active").eq("business_id", params.businessId).eq("event_key", params.eventKey).maybeSingle();
+    const fallback = DEFAULT_SMS_TEMPLATES.find((t) => t.event_key === params.eventKey);
+    if (tpl && !tpl.is_active) return;
+    const bodyText = renderTemplateText(tpl?.body || fallback?.body || "", params.vars);
+    if (!bodyText) return;
+    await dispatchSms({
+      businessId: params.businessId,
+      phone: params.customerPhone,
+      message: bodyText,
+      eventKey: params.eventKey,
+      orderId: params.orderId
+    });
+  } catch {
+  }
+}
+async function initiateVoiceVerificationCall(params) {
+  const admin = getSupabaseAdmin();
+  const [{ data: cfg }, { data: order }, { data: biz }] = await Promise.all([
+    admin.from("voice_call_configs").select("*").eq("business_id", params.businessId).maybeSingle(),
+    admin.from("orders").select("*").eq("id", params.orderId).eq("business_id", params.businessId).maybeSingle(),
+    admin.from("businesses").select("name").eq("id", params.businessId).maybeSingle()
+  ]);
+  if (!order) throw new Error("Order not found.");
+  if (!cfg || !cfg.is_active) throw new Error("Voice call verification is not enabled or configured.");
+  const phone = normalizeBdPhone(order.customer_phone) || order.customer_phone;
+  const renderedScript = renderTemplateText(cfg.script_template || "", {
+    customer_name: order.customer_name,
+    order_number: order.order_number,
+    total_amount: order.total_amount,
+    business_name: biz?.name || "BeXpar Store"
+  });
+  const { data: logRow, error: logErr } = await admin.from("voice_call_logs").insert({
+    business_id: params.businessId,
+    order_id: order.id,
+    recipient_phone: phone,
+    provider: cfg.provider,
+    attempt_number: params.attemptNumber || 1,
+    call_status: "initiating",
+    customer_response: "pending",
+    transcript: renderedScript
+  }).select("*").single();
+  if (logErr || !logRow) throw new Error(logErr?.message || "Failed to log voice call.");
+  const token = decryptSecret(String(cfg.auth_token_encrypted || ""));
+  let callSid = "";
+  let callStatus = "initiated";
+  let errorMsg = "";
+  try {
+    if (cfg.provider === "twilio") {
+      if (!cfg.account_sid || !token || !cfg.caller_id) {
+        throw new Error("Twilio Account SID, Auth Token, and Caller ID are required.");
+      }
+      const toNum = phone.startsWith("+") ? phone : `+88${phone}`;
+      const twimlUrl = `${params.publicBaseUrl}/api/webhooks/voice/twiml/${logRow.id}`;
+      const form = new URLSearchParams({
+        To: toNum,
+        From: cfg.caller_id,
+        Url: twimlUrl
+      });
+      const auth = Buffer.from(`${cfg.account_sid}:${token}`).toString("base64");
+      const r = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.account_sid)}/Calls.json`,
+        {
+          method: "POST",
+          headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+          signal: AbortSignal.timeout(8e3)
+        }
+      );
+      const json = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(json.message || `Twilio call failed (HTTP ${r.status})`);
+      callSid = json.sid || "";
+      callStatus = json.status || "queued";
+    } else {
+      const safeUrl = await assertSafeOutboundUrl(String(cfg.api_url || ""));
+      const r = await fetch(safeUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...token ? { Authorization: `Bearer ${token}` } : {}
+        },
+        body: JSON.stringify({
+          call_log_id: logRow.id,
+          business_id: params.businessId,
+          order_id: order.id,
+          order_number: order.order_number,
+          customer_name: order.customer_name,
+          phone,
+          total_amount: order.total_amount,
+          language: cfg.call_language,
+          script: renderedScript,
+          callback_url: `${params.publicBaseUrl}/api/webhooks/voice/callback/${logRow.id}`
+        }),
+        signal: AbortSignal.timeout(8e3)
+      });
+      const json = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(json.message || `Voice webhook failed (HTTP ${r.status})`);
+      callSid = json.call_sid || `custom_${Date.now()}`;
+      callStatus = json.status || "initiated";
+    }
+  } catch (err) {
+    callStatus = "failed";
+    errorMsg = err instanceof Error ? err.message : "Call initiation failed";
+  }
+  const { data: updatedLog } = await admin.from("voice_call_logs").update({
+    call_sid: callSid,
+    call_status: callStatus,
+    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+  }).eq("id", logRow.id).select("*").single();
+  if (errorMsg) throw new Error(errorMsg);
+  broadcastToBusiness(params.businessId, "voice:updated", updatedLog);
+  return updatedLog;
+}
+
 // server/routes/businessRoutes.ts
 var router2 = Router2();
 router2.get("/me", requireAuth, async (req, res) => {
@@ -3633,7 +4268,22 @@ router2.get("/me", requireAuth, async (req, res) => {
     ]);
     const bizMap = /* @__PURE__ */ new Map();
     for (const b of ownedBusinesses || []) {
-      bizMap.set(b.id, { ...b, memberRole: "business_owner", memberPermissions: { inbox: true, orders: true, products: true, customers: true, analytics: true, settings: true } });
+      bizMap.set(b.id, {
+        ...b,
+        memberRole: "business_owner",
+        memberPermissions: {
+          inbox: true,
+          orders: true,
+          products: true,
+          customers: true,
+          analytics: true,
+          accounting: true,
+          inventory: true,
+          landing_pages: true,
+          integrations: true,
+          settings: true
+        }
+      });
     }
     for (const m of memberships || []) {
       const biz = m.business;
@@ -3709,7 +4359,18 @@ router2.post("/businesses", requireAuth, async (req, res) => {
         business_id: business.id,
         user_id: req.user.id,
         role: "business_owner",
-        permissions: { inbox: true, orders: true, products: true, customers: true, analytics: true, settings: true },
+        permissions: {
+          inbox: true,
+          orders: true,
+          products: true,
+          customers: true,
+          analytics: true,
+          accounting: true,
+          inventory: true,
+          landing_pages: true,
+          integrations: true,
+          settings: true
+        },
         status: "active"
       }),
       admin.from("ai_settings").insert({
@@ -3829,7 +4490,7 @@ router2.get("/businesses/:businessId/dashboard", requireAuth, requireBusinessAcc
       { data: recentOrders }
     ] = await Promise.all([
       admin.from("orders").select("id, total_amount, discount, delivery_charge, order_status, created_at").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso),
-      admin.from("order_items").select("order_id, quantity, unit_cost, total_price").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso),
+      admin.from("order_items").select("order_id, product_id, product_name, quantity, unit_cost, total_price").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso),
       admin.from("products").select("id, stock_quantity, low_stock_threshold, status").eq("business_id", businessId),
       admin.from("customers").select("id", { count: "exact", head: true }).eq("business_id", businessId),
       admin.from("coin_wallets").select("*").eq("business_id", businessId).maybeSingle(),
@@ -3838,6 +4499,15 @@ router2.get("/businesses/:businessId/dashboard", requireAuth, requireBusinessAcc
       admin.from("conversations").select("id, channel, customer_name, last_message, last_message_at, unread_count, status").eq("business_id", businessId).order("last_message_at", { ascending: false }).limit(6),
       admin.from("orders").select("id, order_number, customer_name, customer_phone, total_amount, order_status, order_source, created_at").eq("business_id", businessId).order("created_at", { ascending: false }).limit(6)
     ]);
+    let totalExpenses = 0;
+    try {
+      const { data: expRows, error: expErr } = await admin.from("accounting_entries").select("amount").eq("business_id", businessId).eq("entry_type", "expense").gte("entry_date", startIso.slice(0, 10)).lte("entry_date", endIso.slice(0, 10));
+      if (!expErr && expRows) {
+        totalExpenses = expRows.reduce((s, r) => s + Number(r.amount || 0), 0);
+      }
+    } catch {
+      totalExpenses = 0;
+    }
     const orderList = orders || [];
     const todayOrders = orderList.filter((o) => o.created_at >= todayIso).length;
     const byStatus = (s) => orderList.filter((o) => o.order_status === s).length;
@@ -3847,6 +4517,9 @@ router2.get("/businesses/:businessId/dashboard", requireAuth, requireBusinessAcc
     const validOrderIds = new Set(validSalesOrders.map((o) => o.id));
     const totalProductCost = (orderItems || []).filter((it) => validOrderIds.has(it.order_id)).reduce((acc, it) => acc + Number(it.unit_cost || 0) * Number(it.quantity || 1), 0);
     const estimatedProfit = totalSales - totalProductCost - totalDelivery;
+    const netProfit = estimatedProfit - totalExpenses;
+    const returnedOrders = byStatus("returned");
+    const returnRate = orderList.length > 0 ? Number((returnedOrders / orderList.length * 100).toFixed(1)) : 0;
     const prodList = products || [];
     const lowStockProducts = prodList.filter(
       (p) => Number(p.stock_quantity) <= Number(p.low_stock_threshold || 5)
@@ -3856,30 +4529,67 @@ router2.get("/businesses/:businessId/dashboard", requireAuth, requireBusinessAcc
     const aiTokens = aiList.reduce((acc, l) => acc + Number(l.total_tokens || 0), 0);
     const aiCoinsUsed = aiList.reduce((acc, l) => acc + Number(l.coins_deducted || 0), 0);
     const chartMap = /* @__PURE__ */ new Map();
+    const monthMap = /* @__PURE__ */ new Map();
     for (const o of orderList) {
       const day = o.created_at.slice(0, 10);
+      const month = o.created_at.slice(0, 7);
       const curr = chartMap.get(day) || { date: day, sales: 0, orders: 0 };
+      const mCurr = monthMap.get(month) || { date: month, sales: 0, orders: 0 };
       curr.orders += 1;
+      mCurr.orders += 1;
       if (!["cancelled", "returned", "refunded"].includes(o.order_status)) {
-        curr.sales += Number(o.total_amount || 0);
+        const amt = Number(o.total_amount || 0);
+        curr.sales += amt;
+        mCurr.sales += amt;
       }
       chartMap.set(day, curr);
+      monthMap.set(month, mCurr);
     }
     const chartSeries = Array.from(chartMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+    const monthlyChartSeries = Array.from(monthMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+    const prodPerfMap = /* @__PURE__ */ new Map();
+    for (const it of orderItems || []) {
+      if (!validOrderIds.has(it.order_id)) continue;
+      const key = String(it.product_name || "Product");
+      const cur = prodPerfMap.get(key) || { name: key, quantity: 0, revenue: 0 };
+      cur.quantity += Number(it.quantity || 1);
+      cur.revenue += Number(it.total_price || 0);
+      prodPerfMap.set(key, cur);
+    }
+    const productPerformance = Array.from(prodPerfMap.values()).sort((a, b) => b.revenue - a.revenue).slice(0, 5);
+    const courierPerformance = await getCourierPerformanceMetrics(businessId).catch(() => []);
+    const orderStatusBreakdown = [
+      { status: "new", count: byStatus("new") },
+      { status: "pending", count: byStatus("pending") },
+      { status: "confirmed", count: byStatus("confirmed") },
+      { status: "processing", count: byStatus("processing") },
+      { status: "ready_to_ship", count: byStatus("ready_to_ship") },
+      { status: "shipped", count: byStatus("shipped") },
+      { status: "delivered", count: byStatus("delivered") },
+      { status: "cancelled", count: byStatus("cancelled") },
+      { status: "returned", count: returnedOrders }
+    ];
     return res.json({
       stats: {
         totalOrders: orderList.length,
         todayOrders,
+        newOrders: byStatus("new"),
         pendingOrders: byStatus("pending"),
         confirmedOrders: byStatus("confirmed"),
         processingOrders: byStatus("processing"),
+        readyToShipOrders: byStatus("ready_to_ship"),
+        shippedOrders: byStatus("shipped"),
         deliveredOrders: byStatus("delivered"),
         cancelledOrders: byStatus("cancelled"),
+        returnedOrders,
+        returnRate,
         totalProducts: prodList.length,
         lowStockProducts,
         totalCustomers: customersCount || 0,
         totalSales,
+        totalExpenses,
         estimatedProfit,
+        netProfit,
         availableCoins: Number(wallet?.balance || 0),
         totalCoinsUsed: Number(wallet?.total_used || 0),
         totalCoinsPurchased: Number(wallet?.total_purchased || 0),
@@ -3891,7 +4601,11 @@ router2.get("/businesses/:businessId/dashboard", requireAuth, requireBusinessAcc
       connectedChannels: socialConns || [],
       recentConversations: recentConversations || [],
       recentOrders: recentOrders || [],
-      chartSeries
+      chartSeries,
+      monthlyChartSeries,
+      orderStatusBreakdown,
+      productPerformance,
+      courierPerformance
     });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load dashboard." });
@@ -3912,6 +4626,13 @@ router2.post("/businesses/:businessId/products", requireAuth, requireBusinessAcc
     const admin = getSupabaseAdmin();
     const b = req.body;
     if (!b.name) return res.status(400).json({ error: "Product name is required." });
+    const maxProducts = Number(req.business?.subscription_plan?.max_products || 0);
+    if (maxProducts > 0) {
+      const { count } = await admin.from("products").select("id", { count: "exact", head: true }).eq("business_id", req.businessId);
+      if ((count || 0) >= maxProducts) {
+        return res.status(403).json({ error: `Plan product limit (${maxProducts}) reached. Upgrade your subscription plan to add more products.` });
+      }
+    }
     const stockQty = Number(b.stock_quantity || 0);
     const derivedStatus = stockQty <= 0 && b.status !== "draft" ? "out_of_stock" : b.status || "active";
     const images = Array.isArray(b.images) ? b.images : [];
@@ -3944,6 +4665,20 @@ router2.post("/businesses/:businessId/products", requireAuth, requireBusinessAcc
         }))
       );
     }
+    const variants = Array.isArray(b.variants) ? b.variants : [];
+    if (variants.length > 0) {
+      await admin.from("product_variants").insert(
+        variants.map((v) => ({
+          business_id: req.businessId,
+          product_id: product.id,
+          color: v.color || "",
+          size: v.size || "",
+          sku: v.sku || "",
+          price_override: v.price_override !== void 0 ? Number(v.price_override) : null,
+          stock_quantity: Number(v.stock_quantity || 0)
+        }))
+      );
+    }
     return res.status(201).json({ product });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create product." });
@@ -3953,6 +4688,7 @@ router2.patch("/businesses/:businessId/products/:productId", requireAuth, requir
   try {
     const admin = getSupabaseAdmin();
     const b = req.body;
+    const { data: prevProd } = await admin.from("products").select("stock_quantity").eq("id", req.params.productId).eq("business_id", req.businessId).maybeSingle();
     const stockQty = b.stock_quantity !== void 0 ? Number(b.stock_quantity) : void 0;
     let status = b.status;
     if (stockQty !== void 0 && stockQty <= 0 && status === "active") {
@@ -3977,6 +4713,21 @@ router2.patch("/businesses/:businessId/products/:productId", requireAuth, requir
       ...primaryImg !== void 0 ? { primary_image_url: primaryImg } : {}
     }).eq("id", req.params.productId).eq("business_id", req.businessId).select("*").single();
     if (error) return res.status(400).json({ error: error.message });
+    if (stockQty !== void 0 && prevProd && stockQty !== Number(prevProd.stock_quantity)) {
+      const diff = stockQty - Number(prevProd.stock_quantity);
+      try {
+        await admin.from("inventory_movements").insert({
+          business_id: req.businessId,
+          product_id: req.params.productId,
+          movement_type: "adjustment",
+          quantity_change: diff,
+          stock_after: stockQty,
+          note: "Updated from Product Editor",
+          created_by: req.user.id
+        });
+      } catch {
+      }
+    }
     if (images) {
       await admin.from("product_images").delete().eq("product_id", req.params.productId);
       if (images.length > 0) {
@@ -4003,6 +4754,98 @@ router2.delete("/businesses/:businessId/products/:productId", requireAuth, requi
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete product." });
+  }
+});
+router2.get("/businesses/:businessId/product-categories", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("product_categories").select("*").eq("business_id", req.businessId).order("name");
+    if (error) return res.json({ categories: [] });
+    return res.json({ categories: data || [] });
+  } catch {
+    return res.json({ categories: [] });
+  }
+});
+router2.post("/businesses/:businessId/product-categories", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { name, description } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: "Category name is required." });
+    const { data, error } = await admin.from("product_categories").upsert(
+      { business_id: req.businessId, name: name.trim(), description: (description || "").trim() },
+      { onConflict: "business_id,name" }
+    ).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ category: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to save category." });
+  }
+});
+router2.delete("/businesses/:businessId/product-categories/:categoryId", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    await admin.from("product_categories").delete().eq("id", req.params.categoryId).eq("business_id", req.businessId);
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Delete category failed." });
+  }
+});
+router2.post("/businesses/:businessId/products/:productId/variants", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { color, size, sku, price_override, stock_quantity } = req.body;
+    const { data, error } = await admin.from("product_variants").insert({
+      business_id: req.businessId,
+      product_id: req.params.productId,
+      color: String(color || "").trim(),
+      size: String(size || "").trim(),
+      sku: String(sku || "").trim(),
+      price_override: price_override !== void 0 && price_override !== "" ? Number(price_override) : null,
+      stock_quantity: Number(stock_quantity || 0)
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ variant: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create variant." });
+  }
+});
+router2.delete("/businesses/:businessId/products/:productId/variants/:variantId", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    await admin.from("product_variants").delete().eq("id", req.params.variantId).eq("business_id", req.businessId);
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete variant." });
+  }
+});
+router2.post("/businesses/:businessId/products/import-csv", requireAuth, requireBusinessAccess("products"), requireFeature("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { rows } = req.body;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ error: "No CSV product rows provided." });
+    }
+    const cleanRows = rows.filter((r) => r.name && String(r.name).trim()).slice(0, 200).map((r, i) => {
+      const stock = Math.max(0, Number(r.stock_quantity || 0));
+      return {
+        business_id: req.businessId,
+        name: String(r.name).trim(),
+        sku: String(r.sku || `CSV-${Date.now().toString().slice(-4)}-${i + 1}`).trim(),
+        description: String(r.description || "").trim(),
+        regular_price: Math.max(0, Number(r.regular_price || 0)),
+        discount_price: r.discount_price ? Number(r.discount_price) : null,
+        purchase_cost: Math.max(0, Number(r.purchase_cost || 0)),
+        stock_quantity: stock,
+        category_name: String(r.category_name || "General").trim(),
+        status: stock <= 0 ? "out_of_stock" : "active"
+      };
+    });
+    if (cleanRows.length === 0) return res.status(400).json({ error: "No valid product names found in CSV." });
+    const { data, error } = await admin.from("products").insert(cleanRows).select("*");
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ importedCount: (data || []).length, products: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "CSV import failed." });
   }
 });
 router2.get("/businesses/:businessId/customers", requireAuth, requireBusinessAccess("customers"), requireFeature("crm"), async (req, res) => {
@@ -4039,7 +4882,7 @@ router2.post("/businesses/:businessId/customers", requireAuth, requireBusinessAc
 router2.patch("/businesses/:businessId/customers/:customerId", requireAuth, requireBusinessAccess("customers"), async (req, res) => {
   try {
     const admin = getSupabaseAdmin();
-    const { name, phone, email, address, tags, notes, segment } = req.body;
+    const { name, phone, email, address, tags, notes, segment, is_blacklisted, blacklist_reason } = req.body;
     const { data, error } = await admin.from("customers").update({
       ...name !== void 0 ? { name } : {},
       ...phone !== void 0 ? { phone } : {},
@@ -4047,7 +4890,9 @@ router2.patch("/businesses/:businessId/customers/:customerId", requireAuth, requ
       ...address !== void 0 ? { address } : {},
       ...tags !== void 0 ? { tags } : {},
       ...notes !== void 0 ? { notes } : {},
-      ...segment !== void 0 ? { segment } : {}
+      ...segment !== void 0 ? { segment } : {},
+      ...is_blacklisted !== void 0 ? { is_blacklisted: Boolean(is_blacklisted) } : {},
+      ...blacklist_reason !== void 0 ? { blacklist_reason: String(blacklist_reason || "") } : {}
     }).eq("id", req.params.customerId).eq("business_id", req.businessId).select("*").single();
     if (error) return res.status(400).json({ error: error.message });
     return res.json({ customer: data });
@@ -4083,22 +4928,53 @@ router2.get("/businesses/:businessId/orders", requireAuth, requireBusinessAccess
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to fetch orders." });
   }
 });
+router2.get("/businesses/:businessId/orders/duplicate-check", requireAuth, requireBusinessAccess("orders"), async (req, res) => {
+  try {
+    const phone = String(req.query.phone || "").trim();
+    if (!phone) return res.json({ isDuplicate: false, recentCount: 0, recentOrders: [] });
+    const admin = getSupabaseAdmin();
+    const since = new Date(Date.now() - 48 * 36e5).toISOString();
+    const { data } = await admin.from("orders").select("id, order_number, total_amount, order_status, created_at").eq("business_id", req.businessId).eq("customer_phone", phone).gte("created_at", since).order("created_at", { ascending: false });
+    const recentOrders = data || [];
+    return res.json({
+      isDuplicate: recentOrders.length > 0,
+      recentCount: recentOrders.length,
+      recentOrders
+    });
+  } catch {
+    return res.json({ isDuplicate: false, recentCount: 0, recentOrders: [] });
+  }
+});
 router2.post("/businesses/:businessId/orders", requireAuth, requireBusinessAccess("orders"), requireFeature("orders"), async (req, res) => {
   try {
     const admin = getSupabaseAdmin();
     const businessId = req.businessId;
+    const maxOrders = Number(req.business?.subscription_plan?.max_orders || 0);
+    if (maxOrders > 0) {
+      const monthStart = new Date((/* @__PURE__ */ new Date()).getFullYear(), (/* @__PURE__ */ new Date()).getMonth(), 1).toISOString();
+      const { count } = await admin.from("orders").select("id", { count: "exact", head: true }).eq("business_id", businessId).gte("created_at", monthStart);
+      if ((count || 0) >= maxOrders) {
+        return res.status(403).json({ error: `Monthly order limit (${maxOrders}) reached for your current plan. Upgrade to create more orders.` });
+      }
+    }
     const {
       customer_name,
       customer_phone,
+      alt_phone,
       customer_address,
+      district,
+      thana,
       items,
       discount,
       delivery_charge,
+      advance_payment,
       payment_method,
       order_source,
       notes,
       conversation_id,
-      confirm_now
+      assigned_staff_id,
+      confirm_now,
+      initial_status
     } = req.body;
     if (!customer_name || !customer_phone || !customer_address || !items?.length) {
       return res.status(400).json({ error: "Customer name, phone, address, and at least one item are required." });
@@ -4137,10 +5013,11 @@ router2.post("/businesses/:businessId/orders", requireAuth, requireBusinessAcces
     });
     const disc = Number(discount || 0);
     const deliv = Number(delivery_charge || 0);
+    const advPay = Number(advance_payment || 0);
     const totalAmount = Math.max(0, subtotal - disc + deliv);
     const risk = await evaluateOrderRisk({ businessId, customerPhone: customer_phone, totalAmount });
     const orderNumber = `BX-${Date.now().toString().slice(-6)}`;
-    const initialStatus = confirm_now ? "confirmed" : "pending";
+    const initialStatus = confirm_now ? "confirmed" : initial_status || "pending";
     const { data: order, error } = await admin.from("orders").insert({
       business_id: businessId,
       order_number: orderNumber,
@@ -4148,17 +5025,23 @@ router2.post("/businesses/:businessId/orders", requireAuth, requireBusinessAcces
       conversation_id: conversation_id || null,
       customer_name,
       customer_phone,
+      alt_phone: alt_phone || "",
       customer_address,
+      district: district || "",
+      thana: thana || "",
       subtotal,
       discount: disc,
       delivery_charge: deliv,
+      advance_payment: advPay,
       total_amount: totalAmount,
       payment_method: payment_method || "cod",
-      payment_status: "unpaid",
+      payment_status: advPay >= totalAmount && totalAmount > 0 ? "paid" : advPay > 0 ? "partial" : "unpaid",
       order_status: initialStatus,
       order_source: order_source || "manual",
       risk_level: risk.riskLevel,
       risk_reasons: risk.reasons,
+      is_duplicate: risk.isDuplicate,
+      assigned_staff_id: assigned_staff_id || null,
       notes: notes || "",
       created_by: req.user.id
     }).select("*").single();
@@ -4169,7 +5052,7 @@ router2.post("/businesses/:businessId/orders", requireAuth, requireBusinessAcces
       order_id: order.id,
       old_status: "",
       new_status: initialStatus,
-      note: confirm_now ? "Order created and confirmed from Mini Store POS" : "Order created",
+      note: confirm_now ? "Order created and confirmed" : "Order created",
       changed_by: req.user.id
     });
     if (confirm_now) {
@@ -4179,6 +5062,19 @@ router2.post("/businesses/:businessId/orders", requireAuth, requireBusinessAcces
         if (p) {
           const nextStock = Math.max(0, Number(p.stock_quantity || 0) - Number(item.quantity));
           await admin.from("products").update({ stock_quantity: nextStock, ...nextStock === 0 ? { status: "out_of_stock" } : {} }).eq("id", item.product_id);
+          try {
+            await admin.from("inventory_movements").insert({
+              business_id: businessId,
+              product_id: item.product_id,
+              order_id: order.id,
+              movement_type: "sale",
+              quantity_change: -Number(item.quantity),
+              stock_after: nextStock,
+              note: `Sold in Order ${orderNumber}`,
+              created_by: req.user.id
+            });
+          } catch {
+          }
         }
       }
       void sendMetaCapiEvent({
@@ -4197,17 +5093,207 @@ router2.post("/businesses/:businessId/orders", requireAuth, requireBusinessAcces
         last_order_at: (/* @__PURE__ */ new Date()).toISOString()
       }).eq("id", customerId);
     }
+    const bizName = req.business?.name || "BeXpar Store";
+    void triggerOrderEventSms({
+      businessId,
+      orderId: order.id,
+      eventKey: confirm_now ? "confirmed" : "order_received",
+      customerPhone: customer_phone,
+      vars: {
+        customer_name,
+        order_number: orderNumber,
+        total_amount: totalAmount,
+        status: initialStatus,
+        business_name: bizName
+      }
+    });
+    if (!confirm_now) {
+      const { data: vCfg } = await admin.from("voice_call_configs").select("is_active, auto_call_new_orders").eq("business_id", businessId).maybeSingle();
+      if (vCfg?.is_active && vCfg?.auto_call_new_orders) {
+        void initiateVoiceVerificationCall({ businessId, orderId: order.id, publicBaseUrl: resolveAppBaseUrl(req) }).catch(() => {
+        });
+      }
+    }
     broadcastToBusiness(businessId, "order:created", order);
     return res.status(201).json({ order });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create order." });
   }
 });
+router2.patch("/businesses/:businessId/orders/:orderId", requireAuth, requireBusinessAccess("orders"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const { data: existing } = await admin.from("orders").select("*, items:order_items(*)").eq("id", req.params.orderId).eq("business_id", businessId).maybeSingle();
+    if (!existing) return res.status(404).json({ error: "Order not found." });
+    const b = req.body;
+    const items = Array.isArray(b.items) ? b.items : null;
+    let subtotal = Number(existing.subtotal || 0);
+    if (items && items.length > 0) {
+      subtotal = 0;
+      const newItems = items.map((i) => {
+        const qty = Math.max(1, Number(i.quantity || 1));
+        const unitPrice = Number(i.unit_price || 0);
+        const total = qty * unitPrice;
+        subtotal += total;
+        return {
+          business_id: businessId,
+          order_id: existing.id,
+          product_id: i.product_id || null,
+          product_name: i.product_name || "Product",
+          variant_color: i.variant_color || "",
+          variant_size: i.variant_size || "",
+          quantity: qty,
+          unit_price: unitPrice,
+          total_price: total
+        };
+      });
+      await admin.from("order_items").delete().eq("order_id", existing.id);
+      await admin.from("order_items").insert(newItems);
+    }
+    const disc = b.discount !== void 0 ? Number(b.discount) : Number(existing.discount || 0);
+    const deliv = b.delivery_charge !== void 0 ? Number(b.delivery_charge) : Number(existing.delivery_charge || 0);
+    const advPay = b.advance_payment !== void 0 ? Number(b.advance_payment) : Number(existing.advance_payment || 0);
+    const totalAmount = Math.max(0, subtotal - disc + deliv);
+    const { data: updated, error } = await admin.from("orders").update({
+      ...b.customer_name !== void 0 ? { customer_name: b.customer_name } : {},
+      ...b.customer_phone !== void 0 ? { customer_phone: b.customer_phone } : {},
+      ...b.alt_phone !== void 0 ? { alt_phone: b.alt_phone } : {},
+      ...b.customer_address !== void 0 ? { customer_address: b.customer_address } : {},
+      ...b.district !== void 0 ? { district: b.district } : {},
+      ...b.thana !== void 0 ? { thana: b.thana } : {},
+      ...b.payment_method !== void 0 ? { payment_method: b.payment_method } : {},
+      ...b.payment_status !== void 0 ? { payment_status: b.payment_status } : {},
+      ...b.assigned_staff_id !== void 0 ? { assigned_staff_id: b.assigned_staff_id || null } : {},
+      ...b.notes !== void 0 ? { notes: b.notes } : {},
+      subtotal,
+      discount: disc,
+      delivery_charge: deliv,
+      advance_payment: advPay,
+      total_amount: totalAmount,
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", existing.id).select("*, items:order_items(*), history:order_status_history(*), shipments:courier_shipments(*)").single();
+    if (error) return res.status(400).json({ error: error.message });
+    await writeAuditLog({
+      actorId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      businessId,
+      action: "order_edited",
+      targetType: "order",
+      targetId: existing.id,
+      details: { order_number: existing.order_number, totalAmount }
+    });
+    return res.json({ order: updated });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to edit order." });
+  }
+});
+router2.delete("/businesses/:businessId/orders/:orderId", requireAuth, requireBusinessAccess("orders"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const { data: existing } = await admin.from("orders").select("*, items:order_items(*)").eq("id", req.params.orderId).eq("business_id", businessId).maybeSingle();
+    if (!existing) return res.status(404).json({ error: "Order not found." });
+    const deductedStates = /* @__PURE__ */ new Set(["confirmed", "processing", "ready_to_ship", "shipped", "delivered"]);
+    if (deductedStates.has(existing.order_status)) {
+      for (const item of existing.items || []) {
+        if (!item.product_id) continue;
+        const { data: prod } = await admin.from("products").select("stock_quantity, status").eq("id", item.product_id).maybeSingle();
+        if (prod) {
+          const nextStock = Number(prod.stock_quantity) + Number(item.quantity);
+          await admin.from("products").update({ stock_quantity: nextStock, ...prod.status === "out_of_stock" ? { status: "active" } : {} }).eq("id", item.product_id);
+        }
+      }
+    }
+    const { error } = await admin.from("orders").delete().eq("id", existing.id).eq("business_id", businessId);
+    if (error) return res.status(400).json({ error: error.message });
+    await writeAuditLog({
+      actorId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      businessId,
+      action: "order_deleted",
+      targetType: "order",
+      targetId: existing.id,
+      details: { order_number: existing.order_number }
+    });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete order." });
+  }
+});
+router2.post("/businesses/:businessId/orders/bulk-status", requireAuth, requireBusinessAccess("orders"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const { orderIds, order_status, note } = req.body;
+    if (!Array.isArray(orderIds) || orderIds.length === 0 || !order_status) {
+      return res.status(400).json({ error: "orderIds and order_status are required." });
+    }
+    const { data: orders } = await admin.from("orders").select("*, items:order_items(*)").eq("business_id", businessId).in("id", orderIds);
+    const deductedStates = /* @__PURE__ */ new Set(["confirmed", "processing", "ready_to_ship", "shipped", "delivered"]);
+    let updatedCount = 0;
+    for (const existing of orders || []) {
+      const oldStatus = existing.order_status;
+      if (oldStatus === order_status) continue;
+      const wasDeducted = deductedStates.has(oldStatus);
+      const willBeDeducted = deductedStates.has(order_status);
+      if (!wasDeducted && willBeDeducted) {
+        for (const item of existing.items || []) {
+          if (!item.product_id) continue;
+          const { data: prod } = await admin.from("products").select("stock_quantity").eq("id", item.product_id).maybeSingle();
+          if (prod) {
+            const nextStock = Math.max(0, Number(prod.stock_quantity) - Number(item.quantity));
+            await admin.from("products").update({ stock_quantity: nextStock, ...nextStock === 0 ? { status: "out_of_stock" } : {} }).eq("id", item.product_id);
+          }
+        }
+      } else if (wasDeducted && (order_status === "cancelled" || order_status === "returned")) {
+        for (const item of existing.items || []) {
+          if (!item.product_id) continue;
+          const { data: prod } = await admin.from("products").select("stock_quantity, status").eq("id", item.product_id).maybeSingle();
+          if (prod) {
+            const nextStock = Number(prod.stock_quantity) + Number(item.quantity);
+            await admin.from("products").update({ stock_quantity: nextStock, ...prod.status === "out_of_stock" ? { status: "active" } : {} }).eq("id", item.product_id);
+          }
+        }
+      }
+      await admin.from("orders").update({ order_status, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", existing.id);
+      await admin.from("order_status_history").insert({
+        business_id: businessId,
+        order_id: existing.id,
+        old_status: oldStatus,
+        new_status: order_status,
+        note: note || "Bulk status update",
+        changed_by: req.user.id
+      });
+      if (["confirmed", "shipped", "delivered", "cancelled"].includes(order_status)) {
+        void triggerOrderEventSms({
+          businessId,
+          orderId: existing.id,
+          eventKey: order_status,
+          customerPhone: existing.customer_phone,
+          vars: {
+            customer_name: existing.customer_name,
+            order_number: existing.order_number,
+            total_amount: existing.total_amount,
+            status: order_status,
+            business_name: req.business?.name || "BeXpar Store"
+          }
+        });
+      }
+      updatedCount += 1;
+    }
+    return res.json({ updatedCount });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Bulk status update failed." });
+  }
+});
 router2.patch("/businesses/:businessId/orders/:orderId/status", requireAuth, requireBusinessAccess("orders"), async (req, res) => {
   try {
     const admin = getSupabaseAdmin();
     const businessId = req.businessId;
-    const { order_status, payment_status, note, risk_notes } = req.body;
+    const { order_status, payment_status, note, risk_notes, assigned_staff_id } = req.body;
     const { data: existing } = await admin.from("orders").select("*, items:order_items(*)").eq("id", req.params.orderId).eq("business_id", businessId).maybeSingle();
     if (!existing) return res.status(404).json({ error: "Order not found." });
     const oldStatus = existing.order_status;
@@ -4222,6 +5308,19 @@ router2.patch("/businesses/:businessId/orders/:orderId/status", requireAuth, req
         if (prod) {
           const nextStock = Math.max(0, Number(prod.stock_quantity) - Number(item.quantity));
           await admin.from("products").update({ stock_quantity: nextStock, ...nextStock === 0 ? { status: "out_of_stock" } : {} }).eq("id", item.product_id);
+          try {
+            await admin.from("inventory_movements").insert({
+              business_id: businessId,
+              product_id: item.product_id,
+              order_id: existing.id,
+              movement_type: "sale",
+              quantity_change: -Number(item.quantity),
+              stock_after: nextStock,
+              note: `Order ${existing.order_number} confirmed`,
+              created_by: req.user.id
+            });
+          } catch {
+          }
         }
       }
     } else if (wasDeducted && (newStatus === "cancelled" || newStatus === "returned")) {
@@ -4231,13 +5330,27 @@ router2.patch("/businesses/:businessId/orders/:orderId/status", requireAuth, req
         if (prod) {
           const nextStock = Number(prod.stock_quantity) + Number(item.quantity);
           await admin.from("products").update({ stock_quantity: nextStock, ...prod.status === "out_of_stock" ? { status: "active" } : {} }).eq("id", item.product_id);
+          try {
+            await admin.from("inventory_movements").insert({
+              business_id: businessId,
+              product_id: item.product_id,
+              order_id: existing.id,
+              movement_type: "return",
+              quantity_change: Number(item.quantity),
+              stock_after: nextStock,
+              note: `Order ${existing.order_number} ${newStatus}`,
+              created_by: req.user.id
+            });
+          } catch {
+          }
         }
       }
     }
     const { data: updated, error } = await admin.from("orders").update({
       ...order_status ? { order_status } : {},
       ...payment_status ? { payment_status } : {},
-      ...risk_notes !== void 0 ? { risk_notes } : {}
+      ...risk_notes !== void 0 ? { risk_notes } : {},
+      ...assigned_staff_id !== void 0 ? { assigned_staff_id: assigned_staff_id || null } : {}
     }).eq("id", req.params.orderId).eq("business_id", businessId).select("*").single();
     if (error) return res.status(400).json({ error: error.message });
     if (order_status && order_status !== oldStatus) {
@@ -4259,6 +5372,21 @@ router2.patch("/businesses/:businessId/orders/:orderId/status", requireAuth, req
           customerPhone: existing.customer_phone
         });
       }
+      if (["confirmed", "shipped", "delivered", "cancelled"].includes(order_status)) {
+        void triggerOrderEventSms({
+          businessId,
+          orderId: existing.id,
+          eventKey: order_status,
+          customerPhone: existing.customer_phone,
+          vars: {
+            customer_name: existing.customer_name,
+            order_number: existing.order_number,
+            total_amount: existing.total_amount,
+            status: order_status,
+            business_name: req.business?.name || "BeXpar Store"
+          }
+        });
+      }
     }
     return res.json({ order: updated });
   } catch (err) {
@@ -4277,19 +5405,45 @@ router2.get("/businesses/:businessId/staff", requireAuth, requireBusinessAccess(
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load staff." });
   }
 });
+router2.get("/businesses/:businessId/activity-logs", requireAuth, requireBusinessAccess("settings"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("audit_logs").select("*").eq("business_id", req.businessId).order("created_at", { ascending: false }).limit(100);
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ logs: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load activity logs." });
+  }
+});
 router2.post("/businesses/:businessId/staff/invite", requireAuth, requireBusinessAccess("settings"), requireFeature("staff_accounts"), async (req, res) => {
   try {
     const admin = getSupabaseAdmin();
     const { email, role, permissions } = req.body;
     if (!email) return res.status(400).json({ error: "Staff email is required." });
+    const maxStaff = Number(req.business?.subscription_plan?.max_staff || 0);
+    if (maxStaff > 0) {
+      const { count } = await admin.from("business_members").select("id", { count: "exact", head: true }).eq("business_id", req.businessId).eq("status", "active");
+      if ((count || 0) >= maxStaff) {
+        return res.status(403).json({ error: `Team seat limit (${maxStaff}) reached for your current plan.` });
+      }
+    }
+    const defaultPermissionsByRole = {
+      business_admin: { inbox: true, orders: true, products: true, customers: true, analytics: true, accounting: true, inventory: true, landing_pages: true, integrations: true, settings: true },
+      manager: { inbox: true, orders: true, products: true, customers: true, analytics: true, accounting: true, inventory: true, landing_pages: true, integrations: false, settings: false },
+      moderator: { inbox: true, orders: true, products: false, customers: true, analytics: false, accounting: false, inventory: false, landing_pages: false, integrations: false, settings: false },
+      business_staff: { inbox: true, orders: true, products: true, customers: true, analytics: false, accounting: false, inventory: false, landing_pages: false, integrations: false, settings: false },
+      support_staff: { inbox: true, orders: false, products: false, customers: true, analytics: false, accounting: false, inventory: false, landing_pages: false, integrations: false, settings: false }
+    };
+    const safeRole = role || "business_staff";
+    const resolvedPermissions = permissions || defaultPermissionsByRole[safeRole] || defaultPermissionsByRole.business_staff;
     const { data: existingProfile } = await admin.from("profiles").select("id").eq("email", email.trim().toLowerCase()).maybeSingle();
     if (existingProfile) {
       await admin.from("business_members").upsert(
         {
           business_id: req.businessId,
           user_id: existingProfile.id,
-          role: role || "business_staff",
-          permissions: permissions || { inbox: true, orders: true, products: true, customers: true, analytics: false, settings: false },
+          role: safeRole,
+          permissions: resolvedPermissions,
           status: "active"
         },
         { onConflict: "business_id,user_id" }
@@ -4298,7 +5452,17 @@ router2.post("/businesses/:businessId/staff/invite", requireAuth, requireBusines
         businessId: req.businessId,
         userId: existingProfile.id,
         title: "Added to Business Team",
-        body: `You were added as ${role || "business_staff"}.`
+        body: `You were added as ${safeRole}.`
+      });
+      await writeAuditLog({
+        actorId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        businessId: req.businessId,
+        action: "staff_member_added",
+        targetType: "business_member",
+        targetId: existingProfile.id,
+        details: { email: email.trim().toLowerCase(), role: safeRole }
       });
       return res.json({ addedDirectly: true });
     }
@@ -4306,8 +5470,8 @@ router2.post("/businesses/:businessId/staff/invite", requireAuth, requireBusines
     const { data: inv, error } = await admin.from("staff_invitations").insert({
       business_id: req.businessId,
       email: email.trim().toLowerCase(),
-      role: role || "business_staff",
-      permissions: permissions || { inbox: true, orders: true, products: true, customers: true, analytics: false, settings: false },
+      role: safeRole,
+      permissions: resolvedPermissions,
       token,
       invited_by: req.user.id
     }).select("*").single();
@@ -4327,6 +5491,16 @@ router2.patch("/businesses/:businessId/staff/:memberId", requireAuth, requireBus
       ...status !== void 0 ? { status } : {}
     }).eq("id", req.params.memberId).eq("business_id", req.businessId).select("*").single();
     if (error) return res.status(400).json({ error: error.message });
+    await writeAuditLog({
+      actorId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      businessId: req.businessId,
+      action: "staff_member_updated",
+      targetType: "business_member",
+      targetId: req.params.memberId,
+      details: { role, status }
+    });
     return res.json({ member: data });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Update failed." });
@@ -5987,7 +7161,7 @@ router4.put("/businesses/:businessId/couriers", requireAuth, requireBusinessAcce
 router4.post("/businesses/:businessId/couriers/:provider/reveal", requireAuth, requireBusinessAccess("settings"), requireFeature("courier"), async (req, res) => {
   try {
     const provider = req.params.provider;
-    if (provider !== "steadfast" && provider !== "pathao") {
+    if (!["steadfast", "pathao", "redx", "carrybee"].includes(provider)) {
       return res.status(400).json({ error: "Invalid courier provider." });
     }
     const credentials = await revealBusinessCourierCredentials(req.businessId, provider);
@@ -6009,7 +7183,7 @@ router4.post("/businesses/:businessId/couriers/:provider/reveal", requireAuth, r
 router4.patch("/businesses/:businessId/couriers/:provider", requireAuth, requireBusinessAccess("settings"), requireFeature("courier"), async (req, res) => {
   try {
     const provider = req.params.provider;
-    if (provider !== "steadfast" && provider !== "pathao") {
+    if (!["steadfast", "pathao", "redx", "carrybee"].includes(provider)) {
       return res.status(400).json({ error: "Invalid courier provider." });
     }
     const { is_active, is_default } = req.body;
@@ -6036,7 +7210,7 @@ router4.patch("/businesses/:businessId/couriers/:provider", requireAuth, require
 router4.delete("/businesses/:businessId/couriers/:provider", requireAuth, requireBusinessAccess("settings"), requireFeature("courier"), async (req, res) => {
   try {
     const provider = req.params.provider;
-    if (provider !== "steadfast" && provider !== "pathao") {
+    if (!["steadfast", "pathao", "redx", "carrybee"].includes(provider)) {
       return res.status(400).json({ error: "Invalid courier provider." });
     }
     const result = await disconnectBusinessCourier(req.businessId, provider);
@@ -6058,7 +7232,7 @@ router4.delete("/businesses/:businessId/couriers/:provider", requireAuth, requir
 router4.post("/businesses/:businessId/couriers/:provider/test", requireAuth, requireBusinessAccess("settings"), requireFeature("courier"), async (req, res) => {
   try {
     const provider = req.params.provider;
-    if (provider !== "steadfast" && provider !== "pathao") {
+    if (!["steadfast", "pathao", "redx", "carrybee"].includes(provider)) {
       return res.status(400).json({ error: "Invalid courier provider." });
     }
     const result = await testCourierConnection(req.businessId, provider);
@@ -6067,14 +7241,25 @@ router4.post("/businesses/:businessId/couriers/:provider/test", requireAuth, req
     return res.status(400).json({ error: err instanceof Error ? err.message : "Courier connection verification failed." });
   }
 });
+router4.get("/businesses/:businessId/couriers/performance", requireAuth, requireBusinessAccess("analytics"), async (req, res) => {
+  try {
+    const metrics = await getCourierPerformanceMetrics(req.businessId);
+    return res.json({ metrics });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load courier metrics." });
+  }
+});
 router4.post("/businesses/:businessId/orders/:orderId/book-courier", requireAuth, requireBusinessAccess("orders"), requireFeature("courier"), async (req, res) => {
   try {
     const admin = getSupabaseAdmin();
-    const { provider, cityId, zoneId, itemWeight, note } = req.body;
-    if (provider && provider !== "steadfast" && provider !== "pathao") {
+    const { provider, cityId, zoneId, areaName, itemWeight, note } = req.body;
+    if (provider && !["steadfast", "pathao", "redx", "carrybee"].includes(provider)) {
       return res.status(400).json({ error: "Invalid courier provider." });
     }
-    const { data: order } = await admin.from("orders").select("*").eq("id", req.params.orderId).eq("business_id", req.businessId).maybeSingle();
+    const [{ data: order }, { data: biz }] = await Promise.all([
+      admin.from("orders").select("*").eq("id", req.params.orderId).eq("business_id", req.businessId).maybeSingle(),
+      admin.from("businesses").select("name").eq("id", req.businessId).maybeSingle()
+    ]);
     if (!order) return res.status(404).json({ error: "Order not found." });
     const booking = await bookCourierParcel({
       businessId: req.businessId,
@@ -6083,16 +7268,46 @@ router4.post("/businesses/:businessId/orders/:orderId/book-courier", requireAuth
       provider,
       recipientName: order.customer_name,
       recipientPhone: order.customer_phone,
-      recipientAddress: order.customer_address,
-      codAmount: order.payment_status === "paid" ? 0 : Number(order.total_amount),
+      recipientAddress: [order.customer_address, order.thana, order.district].filter(Boolean).join(", "),
+      codAmount: order.payment_status === "paid" ? 0 : Math.max(0, Number(order.total_amount) - Number(order.advance_payment || 0)),
       note: note || order.notes,
       cityId,
       zoneId,
+      areaName: areaName || order.thana || order.district,
       itemWeight
+    });
+    void triggerOrderEventSms({
+      businessId: req.businessId,
+      orderId: order.id,
+      eventKey: "shipped",
+      customerPhone: order.customer_phone,
+      vars: {
+        customer_name: order.customer_name,
+        order_number: order.order_number,
+        total_amount: order.total_amount,
+        status: "shipped",
+        business_name: biz?.name || "BeXpar Store",
+        tracking_id: booking.trackingId
+      }
     });
     return res.json(booking);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : "Parcel booking failed." });
+  }
+});
+router4.post("/businesses/:businessId/orders/bulk-book-courier", requireAuth, requireBusinessAccess("orders"), requireFeature("courier"), async (req, res) => {
+  try {
+    const { orderIds, provider } = req.body;
+    if (!Array.isArray(orderIds) || orderIds.length === 0) {
+      return res.status(400).json({ error: "Select at least one order to book." });
+    }
+    if (provider && !["steadfast", "pathao", "redx", "carrybee"].includes(provider)) {
+      return res.status(400).json({ error: "Invalid courier provider." });
+    }
+    const result = await bulkBookCourierParcels(req.businessId, orderIds, provider);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Bulk courier booking failed." });
   }
 });
 router4.post("/businesses/:businessId/shipments/:shipmentId/sync", requireAuth, requireBusinessAccess("orders"), async (req, res) => {
@@ -6557,7 +7772,7 @@ router5.patch("/users/:userId", async (req, res) => {
     if (full_name !== void 0) payload.full_name = String(full_name).trim();
     if (phone !== void 0) payload.phone = String(phone).trim();
     if (status && ["active", "inactive", "suspended"].includes(status)) payload.status = status;
-    if (role && ["super_admin", "business_owner", "business_admin", "business_staff", "support_staff"].includes(role)) {
+    if (role && ["super_admin", "business_owner", "business_admin", "manager", "moderator", "business_staff", "support_staff"].includes(role)) {
       payload.role = role;
     }
     if (language && ["bn", "en"].includes(language)) payload.language = language;
@@ -7674,8 +8889,14 @@ router5.get("/backup/status", async (_req, res) => {
       admin.from("payments").select("id", { count: "exact", head: true }),
       admin.from("audit_logs").select("id", { count: "exact", head: true })
     ]);
+    const allMigrations = getMigrationFiles();
+    const appliedSet = new Set(schemaStatus.appliedMigrations || []);
+    const pendingFiles = appliedSet.has("manual") ? [] : allMigrations.filter((m) => !appliedSet.has(m.version));
     return res.json({
       schemaStatus,
+      pendingMigrations: pendingFiles.map((f) => f.version),
+      pendingSql: pendingFiles.map((f) => `-- === ${f.version} ===
+${f.sql}`).join("\n\n"),
       tableCounts: {
         profiles: profilesCount || 0,
         businesses: businessesCount || 0,
@@ -7691,6 +8912,43 @@ router5.get("/backup/status", async (_req, res) => {
     });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to inspect database health." });
+  }
+});
+router5.get("/support-tickets", async (_req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("support_tickets").select("*, business:businesses(id, name, email, owner_id)").order("created_at", { ascending: false }).limit(100);
+    if (error) {
+      return res.json({ tickets: [] });
+    }
+    return res.json({ tickets: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load support tickets." });
+  }
+});
+router5.patch("/support-tickets/:ticketId", async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { status, admin_reply } = req.body;
+    const { data, error } = await admin.from("support_tickets").update({
+      ...status ? { status } : {},
+      ...admin_reply !== void 0 ? { admin_reply: admin_reply.trim() } : {},
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", req.params.ticketId).select("*, business:businesses(id, owner_id)").single();
+    if (error) return res.status(400).json({ error: error.message });
+    if (data?.business_id) {
+      await createNotification({
+        businessId: data.business_id,
+        userId: data.business?.owner_id,
+        title: `Support Ticket Updated: ${data.subject}`,
+        body: admin_reply ? admin_reply.trim().slice(0, 140) : `Status changed to ${status || data.status}`,
+        type: "info",
+        link: "settings"
+      });
+    }
+    return res.json({ ticket: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to update ticket." });
   }
 });
 router5.get("/backup/export-config", async (req, res) => {
@@ -7742,6 +9000,1201 @@ router5.get("/backup/export-config", async (req, res) => {
 });
 var adminRoutes_default = router5;
 
+// server/routes/inventoryAccountingRoutes.ts
+import { Router as Router6 } from "express";
+var router6 = Router6();
+router6.get("/businesses/:businessId/suppliers", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("suppliers").select("*").eq("business_id", req.businessId).order("created_at", { ascending: false });
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ suppliers: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load suppliers." });
+  }
+});
+router6.post("/businesses/:businessId/suppliers", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { name, phone, email, company, address, notes } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: "Supplier name is required." });
+    const { data, error } = await admin.from("suppliers").insert({
+      business_id: req.businessId,
+      name: name.trim(),
+      phone: (phone || "").trim(),
+      email: (email || "").trim(),
+      company: (company || "").trim(),
+      address: (address || "").trim(),
+      notes: (notes || "").trim()
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ supplier: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create supplier." });
+  }
+});
+router6.delete("/businesses/:businessId/suppliers/:supplierId", requireAuth, requireBusinessAccess("products"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { error } = await admin.from("suppliers").delete().eq("id", req.params.supplierId).eq("business_id", req.businessId);
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete supplier." });
+  }
+});
+router6.get("/businesses/:businessId/inventory/overview", requireAuth, requireBusinessAccess("products"), requireFeature("inventory"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const [{ data: products }, { data: purchases }, { data: movements }, { data: suppliers }] = await Promise.all([
+      admin.from("products").select("id, name, sku, category_name, stock_quantity, low_stock_threshold, purchase_cost, regular_price, discount_price, status").eq("business_id", businessId).order("name"),
+      admin.from("inventory_purchases").select("*, supplier:suppliers(id, name, company), product:products(id, name, sku)").eq("business_id", businessId).order("created_at", { ascending: false }).limit(80),
+      admin.from("inventory_movements").select("*, product:products(id, name, sku)").eq("business_id", businessId).order("created_at", { ascending: false }).limit(120),
+      admin.from("suppliers").select("*").eq("business_id", businessId).order("name")
+    ]);
+    const tallyMap = /* @__PURE__ */ new Map();
+    for (const m of movements || []) {
+      const pid = String(m.product_id);
+      const cur = tallyMap.get(pid) || { purchased: 0, sold: 0, returned: 0, damaged: 0 };
+      const ch = Math.abs(Number(m.quantity_change || 0));
+      if (m.movement_type === "purchase") cur.purchased += ch;
+      else if (m.movement_type === "sale") cur.sold += ch;
+      else if (m.movement_type === "return") cur.returned += ch;
+      else if (m.movement_type === "damage") cur.damaged += ch;
+      tallyMap.set(pid, cur);
+    }
+    const enrichedProducts = (products || []).map((p) => ({
+      ...p,
+      ...tallyMap.get(p.id) || { purchased: 0, sold: 0, returned: 0, damaged: 0 }
+    }));
+    return res.json({
+      products: enrichedProducts,
+      purchases: purchases || [],
+      movements: movements || [],
+      suppliers: suppliers || []
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load inventory overview." });
+  }
+});
+router6.post("/businesses/:businessId/inventory/purchases", requireAuth, requireBusinessAccess("products"), requireFeature("inventory"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const { supplier_id, product_id, quantity, unit_cost, paid_amount, invoice_ref, notes, purchase_date, record_expense } = req.body;
+    const qty = Math.max(1, Math.round(Number(quantity || 0)));
+    const cost = Math.max(0, Number(unit_cost || 0));
+    if (!product_id || qty <= 0) {
+      return res.status(400).json({ error: "Product and positive quantity are required." });
+    }
+    const { data: product } = await admin.from("products").select("id, name, stock_quantity, status").eq("id", product_id).eq("business_id", businessId).maybeSingle();
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    const totalCost = qty * cost;
+    const paid = Math.min(totalCost, Math.max(0, Number(paid_amount ?? totalCost)));
+    const due = Math.max(0, totalCost - paid);
+    const { data: purchase, error } = await admin.from("inventory_purchases").insert({
+      business_id: businessId,
+      supplier_id: supplier_id || null,
+      product_id,
+      quantity: qty,
+      unit_cost: cost,
+      total_cost: totalCost,
+      paid_amount: paid,
+      due_amount: due,
+      invoice_ref: (invoice_ref || "").trim(),
+      notes: (notes || "").trim(),
+      purchase_date: purchase_date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      created_by: req.user.id
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    const stockBefore = Number(product.stock_quantity || 0);
+    const stockAfter = stockBefore + qty;
+    await admin.from("products").update({
+      stock_quantity: stockAfter,
+      ...cost > 0 ? { purchase_cost: cost } : {},
+      ...product.status === "out_of_stock" && stockAfter > 0 ? { status: "active" } : {}
+    }).eq("id", product_id).eq("business_id", businessId);
+    await admin.from("inventory_movements").insert({
+      business_id: businessId,
+      product_id,
+      movement_type: "purchase",
+      quantity_change: qty,
+      stock_before: stockBefore,
+      stock_after: stockAfter,
+      reference_type: "purchase",
+      reference_id: purchase.id,
+      note: notes || `Stock purchase (${qty} units @ \u09F3${cost})`,
+      created_by: req.user.id
+    });
+    if (record_expense !== false && totalCost > 0) {
+      await admin.from("accounting_entries").insert({
+        business_id: businessId,
+        entry_type: "expense",
+        category: "inventory_purchase",
+        title: `Stock Purchase: ${product.name} (${qty} pcs)`,
+        amount: totalCost,
+        paid_amount: paid,
+        payment_status: due === 0 ? "paid" : paid > 0 ? "partial" : "due",
+        payment_method: "cash",
+        reference_type: "purchase",
+        reference_id: purchase.id,
+        entry_date: purchase_date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+        notes: invoice_ref || notes || "",
+        created_by: req.user.id
+      });
+    }
+    return res.status(201).json({ purchase, stockAfter });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Purchase entry failed." });
+  }
+});
+router6.post("/businesses/:businessId/inventory/adjust", requireAuth, requireBusinessAccess("products"), requireFeature("inventory"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const { product_id, movement_type, quantity_change, note } = req.body;
+    if (!product_id || !quantity_change) {
+      return res.status(400).json({ error: "Product and quantity change are required." });
+    }
+    const { data: product } = await admin.from("products").select("id, stock_quantity, status").eq("id", product_id).eq("business_id", businessId).maybeSingle();
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    const mType = movement_type && ["damage", "return", "adjustment"].includes(movement_type) ? movement_type : "adjustment";
+    const rawQty = Math.round(Number(quantity_change));
+    const delta = mType === "damage" ? -Math.abs(rawQty) : mType === "return" ? Math.abs(rawQty) : rawQty;
+    const stockBefore = Number(product.stock_quantity || 0);
+    const stockAfter = Math.max(0, stockBefore + delta);
+    await admin.from("products").update({
+      stock_quantity: stockAfter,
+      ...stockAfter === 0 && product.status === "active" ? { status: "out_of_stock" } : {},
+      ...stockAfter > 0 && product.status === "out_of_stock" ? { status: "active" } : {}
+    }).eq("id", product_id).eq("business_id", businessId);
+    const { data: movement, error } = await admin.from("inventory_movements").insert({
+      business_id: businessId,
+      product_id,
+      movement_type: mType,
+      quantity_change: delta,
+      stock_before: stockBefore,
+      stock_after: stockAfter,
+      reference_type: "manual_adjustment",
+      note: (note || `${mType} adjustment`).trim(),
+      created_by: req.user.id
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ movement, stockAfter });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Stock adjustment failed." });
+  }
+});
+router6.get("/businesses/:businessId/accounting/overview", requireAuth, requireBusinessAccess("analytics"), requireFeature("accounting"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const start = req.query.start;
+    const end = req.query.end;
+    let entryQuery = admin.from("accounting_entries").select("*").eq("business_id", businessId).order("entry_date", { ascending: false }).order("created_at", { ascending: false });
+    if (start) entryQuery = entryQuery.gte("entry_date", start);
+    if (end) entryQuery = entryQuery.lte("entry_date", end);
+    let orderQuery = admin.from("orders").select("id, total_amount, advance_payment, delivery_charge, payment_status, order_status, created_at").eq("business_id", businessId);
+    if (start) orderQuery = orderQuery.gte("created_at", `${start}T00:00:00.000Z`);
+    if (end) orderQuery = orderQuery.lte("created_at", `${end}T23:59:59.999Z`);
+    const [{ data: entries, error }, { data: orders }, { data: orderItems }] = await Promise.all([
+      entryQuery,
+      orderQuery,
+      admin.from("order_items").select("order_id, quantity, unit_cost").eq("business_id", businessId)
+    ]);
+    if (error) return res.status(400).json({ error: error.message });
+    const validOrders = (orders || []).filter((o) => !["cancelled", "returned", "refunded"].includes(o.order_status));
+    const orderRevenue = validOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0);
+    const validOrderIds = new Set(validOrders.map((o) => o.id));
+    const cogs = (orderItems || []).filter((i) => validOrderIds.has(i.order_id)).reduce((s, i) => s + Number(i.unit_cost || 0) * Number(i.quantity || 1), 0);
+    const entryList = entries || [];
+    const manualIncome = entryList.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.amount || 0), 0);
+    const totalExpenses = entryList.filter((e) => e.entry_type === "expense").reduce((s, e) => s + Number(e.amount || 0), 0);
+    const paidIncomeCash = entryList.filter((e) => e.entry_type === "income").reduce((s, e) => s + Number(e.paid_amount || 0), 0);
+    const paidExpenseCash = entryList.filter((e) => e.entry_type === "expense").reduce((s, e) => s + Number(e.paid_amount || 0), 0);
+    const dueReceivables = entryList.filter((e) => e.entry_type === "income" && e.payment_status !== "paid").reduce((s, e) => s + Math.max(0, Number(e.amount || 0) - Number(e.paid_amount || 0)), 0) + validOrders.filter((o) => o.payment_status !== "paid").reduce((s, o) => s + Math.max(0, Number(o.total_amount || 0) - Number(o.advance_payment || 0)), 0);
+    const duePayables = entryList.filter((e) => e.entry_type === "expense" && e.payment_status !== "paid").reduce((s, e) => s + Math.max(0, Number(e.amount || 0) - Number(e.paid_amount || 0)), 0);
+    const orderCollectedCash = validOrders.reduce(
+      (s, o) => s + (o.payment_status === "paid" ? Number(o.total_amount || 0) : Number(o.advance_payment || 0)),
+      0
+    );
+    const totalIncome = orderRevenue + manualIncome;
+    const netProfit = totalIncome - totalExpenses - cogs;
+    const cashBalance = orderCollectedCash + paidIncomeCash - paidExpenseCash;
+    const categoryTotals = {};
+    for (const e of entryList) {
+      const cat = String(e.category || "general");
+      if (!categoryTotals[cat]) categoryTotals[cat] = { income: 0, expense: 0 };
+      if (e.entry_type === "income") categoryTotals[cat].income += Number(e.amount || 0);
+      else categoryTotals[cat].expense += Number(e.amount || 0);
+    }
+    return res.json({
+      summary: {
+        orderRevenue,
+        manualIncome,
+        totalIncome,
+        totalExpenses,
+        cogs,
+        netProfit,
+        cashBalance,
+        dueReceivables,
+        duePayables
+      },
+      categoryBreakdown: Object.entries(categoryTotals).map(([category, vals]) => ({ category, ...vals })),
+      entries: entryList
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load accounting summary." });
+  }
+});
+router6.post("/businesses/:businessId/accounting/entries", requireAuth, requireBusinessAccess("analytics"), requireFeature("accounting"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { entry_type, category, title, amount, paid_amount, payment_status, payment_method, entry_date, notes } = req.body;
+    if (!title?.trim() || Number(amount || 0) <= 0) {
+      return res.status(400).json({ error: "Entry title and positive amount are required." });
+    }
+    const totalAmt = Math.max(0, Number(amount));
+    const status = payment_status && ["paid", "partial", "due"].includes(payment_status) ? payment_status : "paid";
+    const paidAmt = status === "paid" ? totalAmt : status === "due" ? 0 : Math.min(totalAmt, Math.max(0, Number(paid_amount || 0)));
+    const { data, error } = await admin.from("accounting_entries").insert({
+      business_id: req.businessId,
+      entry_type: entry_type === "income" ? "income" : "expense",
+      category: (category || "general").trim(),
+      title: title.trim(),
+      amount: totalAmt,
+      paid_amount: paidAmt,
+      payment_status: status,
+      payment_method: (payment_method || "cash").trim(),
+      entry_date: entry_date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      notes: (notes || "").trim(),
+      created_by: req.user.id
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ entry: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create accounting entry." });
+  }
+});
+router6.patch("/businesses/:businessId/accounting/entries/:entryId", requireAuth, requireBusinessAccess("analytics"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { payment_status, paid_amount, title, category, notes, amount } = req.body;
+    const { data, error } = await admin.from("accounting_entries").update({
+      ...payment_status !== void 0 ? { payment_status } : {},
+      ...paid_amount !== void 0 ? { paid_amount: Number(paid_amount) } : {},
+      ...amount !== void 0 ? { amount: Number(amount) } : {},
+      ...title !== void 0 ? { title: String(title).trim() } : {},
+      ...category !== void 0 ? { category: String(category).trim() } : {},
+      ...notes !== void 0 ? { notes: String(notes).trim() } : {}
+    }).eq("id", req.params.entryId).eq("business_id", req.businessId).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ entry: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to update accounting entry." });
+  }
+});
+router6.delete("/businesses/:businessId/accounting/entries/:entryId", requireAuth, requireBusinessAccess("analytics"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { error } = await admin.from("accounting_entries").delete().eq("id", req.params.entryId).eq("business_id", req.businessId);
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete entry." });
+  }
+});
+router6.get("/businesses/:businessId/reports/comprehensive", requireAuth, requireBusinessAccess("analytics"), requireFeature("analytics"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const endDate = req.query.end ? /* @__PURE__ */ new Date(`${String(req.query.end)}T23:59:59.999Z`) : /* @__PURE__ */ new Date();
+    const startDate = req.query.start ? /* @__PURE__ */ new Date(`${String(req.query.start)}T00:00:00.000Z`) : new Date(endDate.getTime() - 30 * 864e5);
+    const startIso = startDate.toISOString();
+    const endIso = endDate.toISOString();
+    const startDay = startIso.slice(0, 10);
+    const endDay = endIso.slice(0, 10);
+    const [
+      { data: orders },
+      { data: orderItems },
+      { data: customers },
+      { data: products },
+      { data: movements },
+      { data: entries },
+      { data: capiEvents },
+      courierPerf
+    ] = await Promise.all([
+      admin.from("orders").select("*").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso).order("created_at", { ascending: false }),
+      admin.from("order_items").select("*").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso),
+      admin.from("customers").select("*").eq("business_id", businessId).order("total_spent", { ascending: false }),
+      admin.from("products").select("id, name, sku, category_name, stock_quantity, low_stock_threshold, purchase_cost, regular_price, discount_price").eq("business_id", businessId),
+      admin.from("inventory_movements").select("*, product:products(name, sku)").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso).order("created_at", { ascending: false }).limit(200),
+      admin.from("accounting_entries").select("*").eq("business_id", businessId).gte("entry_date", startDay).lte("entry_date", endDay).order("entry_date", { ascending: false }),
+      admin.from("meta_capi_events").select("*").eq("business_id", businessId).gte("created_at", startIso).lte("created_at", endIso).order("created_at", { ascending: false }),
+      getCourierPerformanceMetrics(businessId)
+    ]);
+    const orderList = orders || [];
+    const activeOrders = orderList.filter((o) => !["cancelled", "returned", "refunded"].includes(o.order_status));
+    const activeIds = new Set(activeOrders.map((o) => o.id));
+    const totalSales = activeOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0);
+    const totalDiscount = activeOrders.reduce((s, o) => s + Number(o.discount || 0), 0);
+    const totalDelivery = activeOrders.reduce((s, o) => s + Number(o.delivery_charge || 0), 0);
+    const totalCogs = (orderItems || []).filter((i) => activeIds.has(i.order_id)).reduce((s, i) => s + Number(i.unit_cost || 0) * Number(i.quantity || 1), 0);
+    const salesByDay = /* @__PURE__ */ new Map();
+    const bySource = /* @__PURE__ */ new Map();
+    const byStatus = /* @__PURE__ */ new Map();
+    for (const o of orderList) {
+      const d = o.created_at.slice(0, 10);
+      const curDay = salesByDay.get(d) || { date: d, orders: 0, revenue: 0, delivered: 0, cancelled: 0 };
+      curDay.orders += 1;
+      if (!["cancelled", "returned", "refunded"].includes(o.order_status)) curDay.revenue += Number(o.total_amount || 0);
+      if (o.order_status === "delivered") curDay.delivered += 1;
+      if (o.order_status === "cancelled" || o.order_status === "returned") curDay.cancelled += 1;
+      salesByDay.set(d, curDay);
+      const src = String(o.order_source || "manual");
+      const curSrc = bySource.get(src) || { source: src, orders: 0, revenue: 0 };
+      curSrc.orders += 1;
+      if (!["cancelled", "returned", "refunded"].includes(o.order_status)) curSrc.revenue += Number(o.total_amount || 0);
+      bySource.set(src, curSrc);
+      byStatus.set(o.order_status, (byStatus.get(o.order_status) || 0) + 1);
+    }
+    const productSales = /* @__PURE__ */ new Map();
+    for (const it of orderItems || []) {
+      if (!activeIds.has(it.order_id)) continue;
+      const key = it.product_id || it.product_name;
+      const cur = productSales.get(key) || { product_name: it.product_name, sku: it.sku || "", units: 0, revenue: 0, cost: 0, profit: 0 };
+      cur.units += Number(it.quantity || 1);
+      cur.revenue += Number(it.total_price || 0);
+      cur.cost += Number(it.unit_cost || 0) * Number(it.quantity || 1);
+      cur.profit = cur.revenue - cur.cost;
+      productSales.set(key, cur);
+    }
+    const expensesList = (entries || []).filter((e) => e.entry_type === "expense");
+    const incomeList = (entries || []).filter((e) => e.entry_type === "income");
+    const totalExpenses = expensesList.reduce((s, e) => s + Number(e.amount || 0), 0);
+    const manualIncome = incomeList.reduce((s, e) => s + Number(e.amount || 0), 0);
+    const capiSuccess = (capiEvents || []).filter((e) => e.status === "sent").length;
+    const capiPurchaseCount = (capiEvents || []).filter((e) => e.event_name === "Purchase").length;
+    return res.json({
+      period: { start: startDay, end: endDay },
+      salesReport: {
+        totalSales,
+        totalDiscount,
+        totalDelivery,
+        totalCogs,
+        netSalesProfit: totalSales - totalCogs - totalDelivery,
+        dailySeries: Array.from(salesByDay.values()).sort((a, b) => a.date.localeCompare(b.date)),
+        bySource: Array.from(bySource.values())
+      },
+      orderReport: {
+        totalOrders: orderList.length,
+        statusBreakdown: Array.from(byStatus.entries()).map(([status, count]) => ({ status, count })),
+        orders: orderList.slice(0, 150)
+      },
+      productReport: {
+        totalProducts: (products || []).length,
+        topProducts: Array.from(productSales.values()).sort((a, b) => b.revenue - a.revenue)
+      },
+      customerReport: {
+        totalCustomers: (customers || []).length,
+        repeatCustomers: (customers || []).filter((c) => Number(c.total_orders || 0) > 1).length,
+        blacklistedCustomers: (customers || []).filter((c) => Boolean(c.is_blacklisted)).length,
+        topCustomers: (customers || []).slice(0, 50)
+      },
+      courierReport: courierPerf,
+      inventoryReport: {
+        lowStockCount: (products || []).filter((p) => Number(p.stock_quantity) <= Number(p.low_stock_threshold || 5)).length,
+        stockValuation: (products || []).reduce((s, p) => s + Number(p.stock_quantity || 0) * Number(p.purchase_cost || 0), 0),
+        products: products || [],
+        movements: movements || []
+      },
+      accountingReport: {
+        orderRevenue: totalSales,
+        manualIncome,
+        totalExpenses,
+        netProfit: totalSales + manualIncome - totalExpenses - totalCogs,
+        entries: entries || []
+      },
+      marketingReport: {
+        totalCapiEvents: (capiEvents || []).length,
+        deliveredEvents: capiSuccess,
+        purchaseEvents: capiPurchaseCount,
+        events: capiEvents || []
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to build comprehensive report." });
+  }
+});
+var inventoryAccountingRoutes_default = router6;
+
+// server/routes/automationAndStoreRoutes.ts
+import crypto6 from "crypto";
+import { Router as Router7 } from "express";
+var router7 = Router7();
+router7.get("/businesses/:businessId/sms/overview", requireAuth, requireBusinessAccess("settings"), requireFeature("sms_automation"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const [{ data: cfg }, templates, { data: logs }] = await Promise.all([
+      admin.from("sms_configs").select("*").eq("business_id", businessId).maybeSingle(),
+      ensureDefaultSmsTemplates(businessId),
+      admin.from("sms_logs").select("*").eq("business_id", businessId).order("created_at", { ascending: false }).limit(50)
+    ]);
+    const safeConfig = cfg ? {
+      id: cfg.id,
+      business_id: cfg.business_id,
+      provider: cfg.provider,
+      sender_id: cfg.sender_id,
+      api_url: cfg.api_url,
+      is_active: cfg.is_active,
+      auto_send_on_order: cfg.auto_send_on_order,
+      balance_cache: cfg.balance_cache,
+      updated_at: cfg.updated_at,
+      has_api_key: Boolean(cfg.api_key_encrypted),
+      has_api_secret: Boolean(cfg.api_secret_encrypted)
+    } : null;
+    return res.json({ config: safeConfig, templates, logs: logs || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load SMS overview." });
+  }
+});
+router7.put("/businesses/:businessId/sms/config", requireAuth, requireBusinessAccess("settings"), requireFeature("sms_automation"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { provider, sender_id, api_url, api_key, api_secret, is_active, auto_send_on_order } = req.body;
+    const cleanUrl = typeof api_url === "string" && api_url.trim() ? await assertSafeOutboundUrl(api_url.trim()) : "";
+    const payload = {
+      business_id: req.businessId,
+      provider: String(provider || "bulksmsbd"),
+      sender_id: String(sender_id || "").trim(),
+      api_url: cleanUrl,
+      is_active: Boolean(is_active),
+      auto_send_on_order: auto_send_on_order !== false,
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (typeof api_key === "string" && api_key.trim()) payload.api_key_encrypted = encryptSecret(api_key.trim());
+    if (typeof api_secret === "string" && api_secret.trim()) payload.api_secret_encrypted = encryptSecret(api_secret.trim());
+    const { data, error } = await admin.from("sms_configs").upsert(payload, { onConflict: "business_id" }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({
+      config: {
+        ...data,
+        api_key_encrypted: void 0,
+        api_secret_encrypted: void 0,
+        has_api_key: Boolean(data.api_key_encrypted),
+        has_api_secret: Boolean(data.api_secret_encrypted)
+      }
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Failed to save SMS configuration." });
+  }
+});
+router7.put("/businesses/:businessId/sms/templates", requireAuth, requireBusinessAccess("settings"), requireFeature("sms_automation"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { event_key, title, body, is_active } = req.body;
+    if (!event_key || !body?.trim()) return res.status(400).json({ error: "Template event key and body are required." });
+    const { data, error } = await admin.from("sms_templates").upsert(
+      {
+        business_id: req.businessId,
+        event_key,
+        title: (title || event_key).trim(),
+        body: body.trim(),
+        is_active: is_active !== false,
+        updated_at: (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { onConflict: "business_id,event_key" }
+    ).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ template: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to update SMS template." });
+  }
+});
+router7.post("/businesses/:businessId/sms/test", requireAuth, requireBusinessAccess("settings"), requireFeature("sms_automation"), async (req, res) => {
+  try {
+    const { phone, message } = req.body;
+    if (!phone?.trim()) return res.status(400).json({ error: "Recipient phone number is required." });
+    const result = await dispatchSms({
+      businessId: req.businessId,
+      phone: phone.trim(),
+      message: message?.trim() || "BeXpar AI SMS Test Message: Your gateway integration is working!",
+      eventKey: "custom"
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "SMS test failed." });
+  }
+});
+router7.post("/businesses/:businessId/sms/balance", requireAuth, requireBusinessAccess("settings"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data: cfg } = await admin.from("sms_configs").select("*").eq("business_id", req.businessId).maybeSingle();
+    if (!cfg || !cfg.api_key_encrypted) return res.status(400).json({ error: "Save your SMS API key first." });
+    const apiKey = decryptSecret(cfg.api_key_encrypted);
+    let balanceText = "Check in provider dashboard";
+    if (cfg.provider === "bulksmsbd") {
+      const r = await fetch(`https://bulksmsbd.net/api/getBalanceApi?api_key=${encodeURIComponent(apiKey)}`);
+      const j = await r.json().catch(() => ({}));
+      if (j.balance !== void 0) balanceText = `\u09F3${j.balance}`;
+    } else if (cfg.provider === "greenweb") {
+      const r = await fetch(`https://api.greenweb.com.bd/g_api.php?token=${encodeURIComponent(apiKey)}&balance`);
+      balanceText = (await r.text()).trim() || balanceText;
+    }
+    await admin.from("sms_configs").update({ balance_cache: balanceText, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", cfg.id);
+    return res.json({ balance: balanceText });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Balance check failed." });
+  }
+});
+router7.get("/businesses/:businessId/voice/overview", requireAuth, requireBusinessAccess("orders"), requireFeature("voice_verification"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const [{ data: cfg }, { data: logs }] = await Promise.all([
+      admin.from("voice_call_configs").select("*").eq("business_id", businessId).maybeSingle(),
+      admin.from("voice_call_logs").select("*, order:orders(order_number, customer_name, total_amount, order_status)").eq("business_id", businessId).order("created_at", { ascending: false }).limit(50)
+    ]);
+    const safeConfig = cfg ? {
+      id: cfg.id,
+      business_id: cfg.business_id,
+      provider: cfg.provider,
+      caller_id: cfg.caller_id,
+      api_url: cfg.api_url,
+      account_sid: cfg.account_sid,
+      is_active: cfg.is_active,
+      auto_call_new_orders: cfg.auto_call_new_orders,
+      max_retries: cfg.max_retries,
+      call_language: cfg.call_language,
+      script_template: cfg.script_template,
+      has_auth_token: Boolean(cfg.auth_token_encrypted),
+      updated_at: cfg.updated_at
+    } : null;
+    return res.json({ config: safeConfig, logs: logs || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load voice verification." });
+  }
+});
+router7.put("/businesses/:businessId/voice/config", requireAuth, requireBusinessAccess("settings"), requireFeature("voice_verification"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const b = req.body;
+    const cleanUrl = typeof b.api_url === "string" && b.api_url.trim() ? await assertSafeOutboundUrl(b.api_url.trim()) : "";
+    const payload = {
+      business_id: req.businessId,
+      provider: b.provider === "custom_webhook" ? "custom_webhook" : "twilio",
+      caller_id: String(b.caller_id || "").trim(),
+      api_url: cleanUrl,
+      account_sid: String(b.account_sid || "").trim(),
+      is_active: Boolean(b.is_active),
+      auto_call_new_orders: Boolean(b.auto_call_new_orders),
+      max_retries: Math.min(5, Math.max(1, Number(b.max_retries || 2))),
+      call_language: b.call_language === "en" ? "en" : "bn",
+      ...b.script_template ? { script_template: String(b.script_template) } : {},
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (typeof b.auth_token === "string" && b.auth_token.trim()) {
+      payload.auth_token_encrypted = encryptSecret(b.auth_token.trim());
+    }
+    const { data, error } = await admin.from("voice_call_configs").upsert(payload, { onConflict: "business_id" }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({
+      config: {
+        ...data,
+        auth_token_encrypted: void 0,
+        has_auth_token: Boolean(data.auth_token_encrypted)
+      }
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Failed to save voice call settings." });
+  }
+});
+router7.post("/businesses/:businessId/orders/:orderId/voice-verify", requireAuth, requireBusinessAccess("orders"), requireFeature("voice_verification"), async (req, res) => {
+  try {
+    const log = await initiateVoiceVerificationCall({
+      businessId: req.businessId,
+      orderId: req.params.orderId,
+      publicBaseUrl: resolveAppBaseUrl(req)
+    });
+    return res.json({ callLog: log });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Failed to start voice verification call." });
+  }
+});
+router7.all("/webhooks/voice/twiml/:logId", async (req, res) => {
+  const admin = getSupabaseAdmin();
+  const { data: log } = await admin.from("voice_call_logs").select("*").eq("id", req.params.logId).maybeSingle();
+  const script = escapeHtml(log?.transcript || "Press 1 to confirm your order or press 2 to cancel.");
+  const gatherAction = escapeHtml(`${resolveAppBaseUrl(req)}/api/webhooks/voice/gather/${req.params.logId}`);
+  const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather numDigits="1" action="${gatherAction}" method="POST" timeout="8">
+    <Say language="bn-BD">${script}</Say>
+  </Gather>
+  <Say>No input received. Goodbye.</Say>
+</Response>`;
+  res.type("text/xml").send(twiml);
+});
+router7.post("/webhooks/voice/gather/:logId", async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const digits = String(req.body?.Digits || "").trim();
+    const { data: log } = await admin.from("voice_call_logs").select("*").eq("id", req.params.logId).maybeSingle();
+    if (log) {
+      const responseStatus = digits === "1" ? "confirmed" : digits === "2" ? "cancelled" : "no_answer";
+      await admin.from("voice_call_logs").update({
+        dtmf_digit: digits,
+        customer_response: responseStatus,
+        call_status: "completed",
+        updated_at: (/* @__PURE__ */ new Date()).toISOString()
+      }).eq("id", log.id);
+      if (log.order_id && (responseStatus === "confirmed" || responseStatus === "cancelled")) {
+        const { data: ord } = await admin.from("orders").select("id, order_status").eq("id", log.order_id).maybeSingle();
+        if (ord && ord.order_status !== responseStatus) {
+          await admin.from("orders").update({ order_status: responseStatus, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", ord.id);
+          await admin.from("order_status_history").insert({
+            business_id: log.business_id,
+            order_id: ord.id,
+            old_status: ord.order_status,
+            new_status: responseStatus,
+            note: `Voice Call Verification DTMF (${digits})`
+          });
+        }
+      }
+      broadcastToBusiness(log.business_id, "voice:updated", { id: log.id, customer_response: responseStatus });
+    }
+    const ack = digits === "1" ? "\u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0\u099F\u09BF \u0995\u09A8\u09AB\u09BE\u09B0\u09CD\u09AE \u0995\u09B0\u09BE \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u09A7\u09A8\u09CD\u09AF\u09AC\u09BE\u09A6!" : "\u0986\u09AA\u09A8\u09BE\u09B0 \u0985\u09B0\u09CD\u09A1\u09BE\u09B0\u099F\u09BF \u09AC\u09BE\u09A4\u09BF\u09B2 \u0995\u09B0\u09BE \u09B9\u09AF\u09BC\u09C7\u099B\u09C7\u0964 \u09A7\u09A8\u09CD\u09AF\u09AC\u09BE\u09A6\u0964";
+    res.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say>${escapeHtml(ack)}</Say></Response>`);
+  } catch {
+    res.type("text/xml").send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+  }
+});
+router7.post("/webhooks/voice/callback/:logId", async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { customer_response, call_status, duration_seconds, transcript, dtmf_digit } = req.body;
+    const { data: log } = await admin.from("voice_call_logs").select("*").eq("id", req.params.logId).maybeSingle();
+    if (!log) return res.status(404).json({ error: "Call log not found." });
+    const nextResp = customer_response || "no_answer";
+    await admin.from("voice_call_logs").update({
+      customer_response: nextResp,
+      call_status: call_status || "completed",
+      duration_seconds: Number(duration_seconds || 0),
+      ...transcript ? { transcript } : {},
+      ...dtmf_digit ? { dtmf_digit } : {},
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", log.id);
+    if (log.order_id && (nextResp === "confirmed" || nextResp === "cancelled")) {
+      const { data: ord } = await admin.from("orders").select("id, order_status").eq("id", log.order_id).maybeSingle();
+      if (ord && ord.order_status !== nextResp) {
+        await admin.from("orders").update({ order_status: nextResp, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", ord.id);
+        await admin.from("order_status_history").insert({
+          business_id: log.business_id,
+          order_id: ord.id,
+          old_status: ord.order_status,
+          new_status: nextResp,
+          note: "Auto-updated from AI Voice Verification callback"
+        });
+      }
+    }
+    broadcastToBusiness(log.business_id, "voice:updated", { id: log.id, customer_response: nextResp });
+    return res.json({ received: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Callback failed." });
+  }
+});
+router7.get("/businesses/:businessId/store-integrations", requireAuth, requireBusinessAccess("settings"), requireFeature("store_integrations"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("store_integrations").select("id, business_id, platform, store_name, store_url, consumer_key_encrypted, consumer_secret_encrypted, webhook_secret_encrypted, is_active, sync_orders, sync_products, last_synced_at, metadata, updated_at").eq("business_id", req.businessId);
+    if (error) return res.status(400).json({ error: error.message });
+    const baseUrl = resolveAppBaseUrl(req);
+    const items = (data || []).map((row) => ({
+      id: row.id,
+      platform: row.platform,
+      store_name: row.store_name,
+      store_url: row.store_url,
+      is_active: row.is_active,
+      sync_orders: row.sync_orders,
+      sync_products: row.sync_products,
+      last_synced_at: row.last_synced_at,
+      updated_at: row.updated_at,
+      has_consumer_key: Boolean(row.consumer_key_encrypted),
+      has_consumer_secret: Boolean(row.consumer_secret_encrypted),
+      has_webhook_secret: Boolean(row.webhook_secret_encrypted),
+      webhook_url: `${baseUrl}/api/webhooks/store/${req.businessId}/${row.platform}`
+    }));
+    return res.json({ integrations: items, baseWebhookUrl: `${baseUrl}/api/webhooks/store/${req.businessId}` });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load store integrations." });
+  }
+});
+router7.put("/businesses/:businessId/store-integrations", requireAuth, requireBusinessAccess("settings"), requireFeature("store_integrations"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { platform, store_name, store_url, consumer_key, consumer_secret, webhook_secret, is_active, sync_orders, sync_products } = req.body;
+    const cleanPlatform = String(platform || "");
+    if (!["woocommerce", "shopify", "custom_website"].includes(cleanPlatform)) {
+      return res.status(400).json({ error: "Platform must be woocommerce, shopify, or custom_website." });
+    }
+    const cleanUrl = typeof store_url === "string" && store_url.trim() ? await assertSafeOutboundUrl(store_url.trim()) : "";
+    const payload = {
+      business_id: req.businessId,
+      platform: cleanPlatform,
+      store_name: String(store_name || cleanPlatform).trim(),
+      store_url: cleanUrl,
+      is_active: is_active !== false,
+      sync_orders: sync_orders !== false,
+      sync_products: Boolean(sync_products),
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (typeof consumer_key === "string" && consumer_key.trim()) payload.consumer_key_encrypted = encryptSecret(consumer_key.trim());
+    if (typeof consumer_secret === "string" && consumer_secret.trim()) payload.consumer_secret_encrypted = encryptSecret(consumer_secret.trim());
+    if (typeof webhook_secret === "string" && webhook_secret.trim()) {
+      payload.webhook_secret_encrypted = encryptSecret(webhook_secret.trim());
+    } else {
+      const { data: existing } = await admin.from("store_integrations").select("webhook_secret_encrypted").eq("business_id", req.businessId).eq("platform", cleanPlatform).maybeSingle();
+      if (!existing?.webhook_secret_encrypted) {
+        payload.webhook_secret_encrypted = encryptSecret(crypto6.randomBytes(20).toString("hex"));
+      }
+    }
+    const { data, error } = await admin.from("store_integrations").upsert(payload, { onConflict: "business_id,platform" }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    await writeAuditLog({
+      actorId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      businessId: req.businessId,
+      action: "store_integration_saved",
+      targetType: "store_integration",
+      targetId: cleanPlatform
+    });
+    return res.json({ integration: { ...data, consumer_key_encrypted: void 0, consumer_secret_encrypted: void 0, webhook_secret_encrypted: void 0 } });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Failed to save store integration." });
+  }
+});
+router7.delete("/businesses/:businessId/store-integrations/:platform", requireAuth, requireBusinessAccess("settings"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    await admin.from("store_integrations").delete().eq("business_id", req.businessId).eq("platform", req.params.platform);
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete integration." });
+  }
+});
+router7.post("/businesses/:businessId/store-integrations/:platform/sync", requireAuth, requireBusinessAccess("settings"), requireFeature("store_integrations"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const businessId = req.businessId;
+    const platform = req.params.platform;
+    const { data: cfg } = await admin.from("store_integrations").select("*").eq("business_id", businessId).eq("platform", platform).maybeSingle();
+    if (!cfg || !cfg.store_url) return res.status(400).json({ error: "Configure and save your Store URL & API keys first." });
+    const baseUrl = (await assertSafeOutboundUrl(cfg.store_url)).replace(/\/+$/, "");
+    const key = decryptSecret(cfg.consumer_key_encrypted || "");
+    const secret = decryptSecret(cfg.consumer_secret_encrypted || "");
+    let importedCount = 0;
+    if (platform === "woocommerce") {
+      if (!key || !secret) return res.status(400).json({ error: "WooCommerce Consumer Key and Secret are required." });
+      const auth = Buffer.from(`${key}:${secret}`).toString("base64");
+      const r = await fetch(`${baseUrl}/wp-json/wc/v3/orders?per_page=15`, {
+        headers: { Authorization: `Basic ${auth}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(1e4)
+      });
+      if (!r.ok) throw new Error(`WooCommerce API error (HTTP ${r.status}). Verify REST API keys & SSL.`);
+      const wcOrders = await r.json();
+      for (const wo of wcOrders) {
+        const orderNumber = `WC-${wo.number || wo.id}`;
+        const { data: exists } = await admin.from("orders").select("id").eq("business_id", businessId).eq("order_number", orderNumber).maybeSingle();
+        if (exists) continue;
+        const phone = wo.billing?.phone || "01000000000";
+        const name = `${wo.billing?.first_name || ""} ${wo.billing?.last_name || ""}`.trim() || "WooCommerce Customer";
+        const addr = wo.billing?.address_1 || wo.billing?.city || "Website Order";
+        const total = Number(wo.total || 0);
+        const deliv = Number(wo.shipping_total || 0);
+        const risk = await evaluateOrderRisk({ businessId, customerPhone: phone, totalAmount: total });
+        const { data: created } = await admin.from("orders").insert({
+          business_id: businessId,
+          order_number: orderNumber,
+          customer_name: name,
+          customer_phone: phone,
+          customer_address: addr,
+          district: wo.billing?.city || "",
+          subtotal: Math.max(0, total - deliv),
+          delivery_charge: deliv,
+          total_amount: total,
+          payment_method: "cod",
+          payment_status: "unpaid",
+          order_status: "new",
+          order_source: "woocommerce",
+          risk_level: risk.riskLevel,
+          risk_reasons: risk.reasons,
+          is_duplicate: risk.isDuplicate
+        }).select("id").single();
+        if (created && wo.line_items?.length) {
+          await admin.from("order_items").insert(
+            wo.line_items.map((li) => ({
+              business_id: businessId,
+              order_id: created.id,
+              product_name: li.name || "WooCommerce Item",
+              quantity: Math.max(1, Number(li.quantity || 1)),
+              unit_price: Number(li.price || 0),
+              total_price: Number(li.total || 0)
+            }))
+          );
+        }
+        importedCount += 1;
+      }
+    } else if (platform === "shopify") {
+      if (!secret) return res.status(400).json({ error: "Shopify Admin API Access Token is required." });
+      const r = await fetch(`${baseUrl}/admin/api/2024-10/orders.json?status=any&limit=15`, {
+        headers: { "X-Shopify-Access-Token": secret, Accept: "application/json" },
+        signal: AbortSignal.timeout(1e4)
+      });
+      if (!r.ok) throw new Error(`Shopify API error (HTTP ${r.status}). Verify Admin Access Token & domain.`);
+      const json = await r.json();
+      for (const so of json.orders || []) {
+        const orderNumber = `SH-${String(so.name || so.id).replace("#", "")}`;
+        const { data: exists } = await admin.from("orders").select("id").eq("business_id", businessId).eq("order_number", orderNumber).maybeSingle();
+        if (exists) continue;
+        const phone = so.shipping_address?.phone || so.customer?.phone || "01000000000";
+        const name = so.shipping_address?.name || `${so.customer?.first_name || ""} ${so.customer?.last_name || ""}`.trim() || "Shopify Customer";
+        const addr = so.shipping_address?.address1 || so.shipping_address?.city || "Shopify Order";
+        const total = Number(so.total_price || 0);
+        const risk = await evaluateOrderRisk({ businessId, customerPhone: phone, totalAmount: total });
+        const { data: created } = await admin.from("orders").insert({
+          business_id: businessId,
+          order_number: orderNumber,
+          customer_name: name,
+          customer_phone: phone,
+          customer_address: addr,
+          district: so.shipping_address?.city || "",
+          subtotal: total,
+          total_amount: total,
+          order_status: "new",
+          order_source: "shopify",
+          risk_level: risk.riskLevel,
+          risk_reasons: risk.reasons,
+          is_duplicate: risk.isDuplicate
+        }).select("id").single();
+        if (created && so.line_items?.length) {
+          await admin.from("order_items").insert(
+            so.line_items.map((li) => {
+              const up = Number(li.price || 0);
+              const q = Math.max(1, Number(li.quantity || 1));
+              return {
+                business_id: businessId,
+                order_id: created.id,
+                product_name: li.title || "Shopify Item",
+                quantity: q,
+                unit_price: up,
+                total_price: up * q
+              };
+            })
+          );
+        }
+        importedCount += 1;
+      }
+    } else {
+      const r = await fetch(baseUrl, { method: "GET", signal: AbortSignal.timeout(6e3) });
+      if (!r.ok) throw new Error(`Custom website endpoint returned HTTP ${r.status}.`);
+    }
+    await admin.from("store_integrations").update({ last_synced_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", cfg.id);
+    return res.json({ ok: true, importedCount, message: `Verified & synced (${importedCount} new orders imported).` });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Store sync failed." });
+  }
+});
+router7.post("/webhooks/store/:businessId/:platform", async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { businessId, platform } = req.params;
+    const { data: cfg } = await admin.from("store_integrations").select("*").eq("business_id", businessId).eq("platform", platform).eq("is_active", true).maybeSingle();
+    if (!cfg) return res.status(404).json({ error: "Active store integration not found." });
+    const secret = decryptSecret(cfg.webhook_secret_encrypted || "");
+    const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+    const wcSig = req.headers["x-wc-webhook-signature"];
+    const shopifySig = req.headers["x-shopify-hmac-sha256"];
+    const customSecret = req.headers["x-bexpar-webhook-secret"];
+    if (!secret) return res.status(401).json({ error: "Webhook secret not configured." });
+    let verified = false;
+    const providedHmac = wcSig || shopifySig;
+    if (providedHmac) {
+      const expected = crypto6.createHmac("sha256", secret).update(rawBody).digest("base64");
+      const a = Buffer.from(providedHmac);
+      const b = Buffer.from(expected);
+      verified = a.length === b.length && crypto6.timingSafeEqual(a, b);
+    } else if (customSecret) {
+      const a = Buffer.from(customSecret);
+      const b = Buffer.from(secret);
+      verified = a.length === b.length && crypto6.timingSafeEqual(a, b);
+    }
+    if (!verified) return res.status(401).json({ error: "Invalid webhook signature or secret." });
+    const body = req.body;
+    const billing = body.billing || body.shipping_address || {};
+    const customerName = String(body.customer_name || billing.name || `${billing.first_name || ""} ${billing.last_name || ""}`.trim() || "Website Customer");
+    const customerPhone = String(body.customer_phone || billing.phone || "01000000000");
+    const customerAddress = String(body.customer_address || billing.address_1 || billing.address1 || "Website Checkout");
+    const totalAmount = Number(body.total_amount || body.total || body.total_price || 0);
+    const risk = await evaluateOrderRisk({ businessId, customerPhone, totalAmount });
+    const orderNumber = `${platform === "woocommerce" ? "WC" : platform === "shopify" ? "SH" : "WEB"}-${Date.now().toString().slice(-6)}`;
+    const { data: order, error } = await admin.from("orders").insert({
+      business_id: businessId,
+      order_number: orderNumber,
+      customer_name: customerName,
+      customer_phone: customerPhone,
+      customer_address: customerAddress,
+      district: String(billing.city || ""),
+      subtotal: totalAmount,
+      total_amount: totalAmount,
+      order_status: "new",
+      order_source: platform === "custom_website" ? "website" : platform,
+      risk_level: risk.riskLevel,
+      risk_reasons: risk.reasons,
+      is_duplicate: risk.isDuplicate
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    await createNotification({
+      businessId,
+      title: `New ${platform} Order ${orderNumber}`,
+      body: `${customerName} placed an order of \u09F3${totalAmount}`,
+      type: "success",
+      link: "orders"
+    });
+    broadcastToBusiness(businessId, "order:created", order);
+    return res.status(201).json({ received: true, orderId: order.id, orderNumber });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Webhook failed." });
+  }
+});
+router7.get("/businesses/:businessId/landing-pages", requireAuth, requireBusinessAccess("settings"), requireFeature("landing_builder"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("landing_pages").select("*, product:products(id, name, regular_price, discount_price, primary_image_url)").eq("business_id", req.businessId).order("created_at", { ascending: false });
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ pages: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load landing pages." });
+  }
+});
+router7.post("/businesses/:businessId/landing-pages", requireAuth, requireBusinessAccess("settings"), requireFeature("landing_builder"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const b = req.body;
+    const title = String(b.title || "").trim();
+    if (!title) return res.status(400).json({ error: "Landing page title is required." });
+    const rawSlug = String(b.slug || title).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `page-${Date.now()}`;
+    const slug = `${rawSlug}-${Math.floor(100 + Math.random() * 900)}`;
+    const { data, error } = await admin.from("landing_pages").insert({
+      business_id: req.businessId,
+      slug: b.slug ? String(b.slug).toLowerCase().replace(/[^a-z0-9-]+/g, "-") : slug,
+      title,
+      template_key: String(b.template_key || "single_product"),
+      custom_domain: String(b.custom_domain || "").trim(),
+      product_id: b.product_id || null,
+      hero_title: String(b.hero_title || title),
+      hero_subtitle: String(b.hero_subtitle || ""),
+      cta_text: String(b.cta_text || "\u0985\u09B0\u09CD\u09A1\u09BE\u09B0 \u0995\u09A8\u09AB\u09BE\u09B0\u09CD\u09AE \u0995\u09B0\u09C1\u09A8"),
+      price_display: Number(b.price_display || 0),
+      discount_price_display: b.discount_price_display ? Number(b.discount_price_display) : null,
+      delivery_inside_dhaka: Number(b.delivery_inside_dhaka ?? 60),
+      delivery_outside_dhaka: Number(b.delivery_outside_dhaka ?? 120),
+      gallery_urls: Array.isArray(b.gallery_urls) ? b.gallery_urls : [],
+      sections: Array.isArray(b.sections) ? b.sections : [],
+      pixel_id: String(b.pixel_id || "").trim(),
+      capi_enabled: b.capi_enabled !== false,
+      is_published: b.is_published !== false
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ page: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create landing page." });
+  }
+});
+router7.patch("/businesses/:businessId/landing-pages/:pageId", requireAuth, requireBusinessAccess("settings"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const b = req.body;
+    const { data, error } = await admin.from("landing_pages").update({
+      ...b.title !== void 0 ? { title: String(b.title).trim() } : {},
+      ...b.slug !== void 0 ? { slug: String(b.slug).toLowerCase().replace(/[^a-z0-9-]+/g, "-") } : {},
+      ...b.template_key !== void 0 ? { template_key: b.template_key } : {},
+      ...b.custom_domain !== void 0 ? { custom_domain: String(b.custom_domain).trim() } : {},
+      ...b.product_id !== void 0 ? { product_id: b.product_id || null } : {},
+      ...b.hero_title !== void 0 ? { hero_title: b.hero_title } : {},
+      ...b.hero_subtitle !== void 0 ? { hero_subtitle: b.hero_subtitle } : {},
+      ...b.cta_text !== void 0 ? { cta_text: b.cta_text } : {},
+      ...b.price_display !== void 0 ? { price_display: Number(b.price_display) } : {},
+      ...b.discount_price_display !== void 0 ? { discount_price_display: b.discount_price_display ? Number(b.discount_price_display) : null } : {},
+      ...b.delivery_inside_dhaka !== void 0 ? { delivery_inside_dhaka: Number(b.delivery_inside_dhaka) } : {},
+      ...b.delivery_outside_dhaka !== void 0 ? { delivery_outside_dhaka: Number(b.delivery_outside_dhaka) } : {},
+      ...b.gallery_urls !== void 0 ? { gallery_urls: b.gallery_urls } : {},
+      ...b.sections !== void 0 ? { sections: b.sections } : {},
+      ...b.pixel_id !== void 0 ? { pixel_id: b.pixel_id } : {},
+      ...b.capi_enabled !== void 0 ? { capi_enabled: Boolean(b.capi_enabled) } : {},
+      ...b.is_published !== void 0 ? { is_published: Boolean(b.is_published) } : {},
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", req.params.pageId).eq("business_id", req.businessId).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ page: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to update landing page." });
+  }
+});
+router7.delete("/businesses/:businessId/landing-pages/:pageId", requireAuth, requireBusinessAccess("settings"), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { error } = await admin.from("landing_pages").delete().eq("id", req.params.pageId).eq("business_id", req.businessId);
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Delete failed." });
+  }
+});
+router7.get("/system/public-landing/:slug", async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data: page } = await admin.from("landing_pages").select("*, business:businesses(id, name, phone, address, logo_url, category), product:products(*, images:product_images(*))").eq("slug", req.params.slug).eq("is_published", true).maybeSingle();
+    if (!page) return res.status(404).json({ error: "Landing page not found or unpublished." });
+    await admin.from("landing_pages").update({ views_count: Number(page.views_count || 0) + 1 }).eq("id", page.id);
+    return res.json({ page });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load landing page." });
+  }
+});
+router7.post("/system/public-landing/:slug/orders", async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data: page } = await admin.from("landing_pages").select("*, business:businesses(id, name, owner_id)").eq("slug", req.params.slug).eq("is_published", true).maybeSingle();
+    if (!page) return res.status(404).json({ error: "Landing page not found." });
+    const { customer_name, customer_phone, customer_address, district, thana, quantity, variant_color, variant_size, delivery_zone, notes } = req.body;
+    if (!customer_name?.trim() || !customer_phone?.trim() || !customer_address?.trim()) {
+      return res.status(400).json({ error: "\u0986\u09AA\u09A8\u09BE\u09B0 \u09A8\u09BE\u09AE, \u09AE\u09CB\u09AC\u09BE\u0987\u09B2 \u09A8\u09AE\u09CD\u09AC\u09B0 \u098F\u09AC\u0982 \u09A0\u09BF\u0995\u09BE\u09A8\u09BE \u09A6\u09BF\u09A8\u0964" });
+    }
+    const qty = Math.max(1, Number(quantity || 1));
+    const unitPrice = Number(page.discount_price_display ?? page.price_display ?? 0);
+    const deliveryCharge = delivery_zone === "outside_dhaka" ? Number(page.delivery_outside_dhaka ?? 120) : Number(page.delivery_inside_dhaka ?? 60);
+    const subtotal = unitPrice * qty;
+    const totalAmount = subtotal + deliveryCharge;
+    const businessId = page.business_id;
+    let customerId = null;
+    const { data: existingCust } = await admin.from("customers").select("id, total_orders, total_spent").eq("business_id", businessId).eq("phone", customer_phone.trim()).maybeSingle();
+    if (existingCust) customerId = existingCust.id;
+    else {
+      const { data: newCust } = await admin.from("customers").insert({ business_id: businessId, name: customer_name.trim(), phone: customer_phone.trim(), address: customer_address.trim() }).select("id").single();
+      customerId = newCust?.id || null;
+    }
+    const risk = await evaluateOrderRisk({ businessId, customerPhone: customer_phone.trim(), totalAmount });
+    const orderNumber = `LP-${Date.now().toString().slice(-6)}`;
+    const { data: order, error } = await admin.from("orders").insert({
+      business_id: businessId,
+      order_number: orderNumber,
+      customer_id: customerId,
+      customer_name: customer_name.trim(),
+      customer_phone: customer_phone.trim(),
+      customer_address: customer_address.trim(),
+      district: (district || "").trim(),
+      thana: (thana || "").trim(),
+      subtotal,
+      delivery_charge: deliveryCharge,
+      total_amount: totalAmount,
+      payment_method: "cod",
+      payment_status: "unpaid",
+      order_status: "new",
+      order_source: "landing_page",
+      risk_level: risk.riskLevel,
+      risk_reasons: risk.reasons,
+      is_duplicate: risk.isDuplicate,
+      notes: notes || `Landing Page: ${page.title}`
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    await admin.from("order_items").insert({
+      business_id: businessId,
+      order_id: order.id,
+      product_id: page.product_id || null,
+      product_name: page.hero_title || page.title,
+      variant_color: variant_color || "",
+      variant_size: variant_size || "",
+      quantity: qty,
+      unit_price: unitPrice,
+      total_price: subtotal
+    });
+    await Promise.all([
+      admin.from("landing_pages").update({ orders_count: Number(page.orders_count || 0) + 1 }).eq("id", page.id),
+      admin.from("order_status_history").insert({ business_id: businessId, order_id: order.id, old_status: "", new_status: "new", note: `Order from landing page /p/${page.slug}` }),
+      createNotification({
+        businessId,
+        userId: page.business?.owner_id,
+        title: `\u09A8\u09A4\u09C1\u09A8 \u09B2\u09CD\u09AF\u09BE\u09A8\u09CD\u09A1\u09BF\u0982 \u09AA\u09C7\u099C \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 ${orderNumber}`,
+        body: `${customer_name.trim()} \u09F3${totalAmount} \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 \u0995\u09B0\u09C7\u099B\u09C7\u09A8`,
+        type: "success",
+        link: "orders"
+      })
+    ]);
+    if (page.capi_enabled) {
+      void sendMetaCapiEvent({
+        businessId,
+        eventName: "Purchase",
+        eventId: `lp_${order.id}`,
+        orderId: order.id,
+        value: totalAmount,
+        customerPhone: customer_phone.trim()
+      });
+    }
+    void triggerOrderEventSms({
+      businessId,
+      orderId: order.id,
+      eventKey: "order_received",
+      customerPhone: customer_phone.trim(),
+      vars: {
+        customer_name: customer_name.trim(),
+        order_number: orderNumber,
+        total_amount: totalAmount,
+        status: "new",
+        business_name: page.business?.name || "BeXpar Store"
+      }
+    });
+    broadcastToBusiness(businessId, "order:created", order);
+    return res.status(201).json({ order });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Landing order failed." });
+  }
+});
+router7.get("/businesses/:businessId/support-tickets", requireAuth, requireBusinessAccess(), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("support_tickets").select("*").eq("business_id", req.businessId).order("created_at", { ascending: false });
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ tickets: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load tickets." });
+  }
+});
+router7.post("/businesses/:businessId/support-tickets", requireAuth, requireBusinessAccess(), async (req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { subject, message, category, priority } = req.body;
+    if (!subject?.trim() || !message?.trim()) {
+      return res.status(400).json({ error: "Subject and message are required." });
+    }
+    const { data, error } = await admin.from("support_tickets").insert({
+      business_id: req.businessId,
+      user_id: req.user.id,
+      subject: subject.trim(),
+      message: message.trim(),
+      category: (category || "general").trim(),
+      priority: ["low", "normal", "high", "urgent"].includes(priority || "") ? priority : "normal"
+    }).select("*").single();
+    if (error) return res.status(400).json({ error: error.message });
+    return res.status(201).json({ ticket: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : "Failed to submit support ticket." });
+  }
+});
+var automationAndStoreRoutes_default = router7;
+
 // server/app.ts
 function createApp() {
   const app2 = express();
@@ -7759,6 +10212,8 @@ function createApp() {
   app2.use("/api", businessRoutes_default);
   app2.use("/api", inboxAndAiRoutes_default);
   app2.use("/api", integrationsAndBillingRoutes_default);
+  app2.use("/api", inventoryAccountingRoutes_default);
+  app2.use("/api", automationAndStoreRoutes_default);
   app2.use("/api/admin", adminRoutes_default);
   app2.get("/api/health", (_req, res) => {
     res.json({ ok: true, app: "BeXpar Ai", supabaseConfigured: Boolean(loadSupabaseConfig()) });

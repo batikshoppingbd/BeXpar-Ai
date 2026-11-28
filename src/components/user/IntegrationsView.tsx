@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Check,
   CheckCircle2,
   Copy,
@@ -9,16 +10,18 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   Loader2,
   Power,
   RefreshCw,
   Star,
+  Store,
   Truck,
   Unplug,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
-import type { Business } from '../../types';
+import { apiFetch, formatMoney } from '../../lib/api';
+import type { Business, StoreIntegration } from '../../types';
 import type { Lang } from '../../i18n/translations';
 
 interface IntegrationsViewProps {
@@ -26,13 +29,16 @@ interface IntegrationsViewProps {
   lang: Lang;
 }
 
+type CourierProv = 'steadfast' | 'pathao' | 'redx' | 'carrybee';
+
 interface SafeCourierAccount {
   id: string;
-  provider: 'steadfast' | 'pathao';
+  provider: CourierProv;
   label: string;
   client_id: string;
   username: string;
   store_id: string;
+  api_url?: string;
   is_sandbox: boolean;
   is_active: boolean;
   is_default: boolean;
@@ -44,7 +50,7 @@ interface SafeCourierAccount {
 }
 
 interface RevealedCourierCreds {
-  provider: 'steadfast' | 'pathao';
+  provider: CourierProv;
   api_key?: string;
   secret_key?: string;
   client_id?: string;
@@ -56,7 +62,7 @@ interface RevealedCourierCreds {
 }
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, lang }) => {
-  const [section, setSection] = useState<'social' | 'courier' | 'capi'>('social');
+  const [section, setSection] = useState<'social' | 'courier' | 'store' | 'capi'>('social');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -94,7 +100,12 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
   // Courier state
   const [steadfastAccount, setSteadfastAccount] = useState<SafeCourierAccount | null>(null);
   const [pathaoAccount, setPathaoAccount] = useState<SafeCourierAccount | null>(null);
-  const [defaultCourier, setDefaultCourier] = useState<'steadfast' | 'pathao' | null>(null);
+  const [redxAccount, setRedxAccount] = useState<SafeCourierAccount | null>(null);
+  const [carrybeeAccount, setCarrybeeAccount] = useState<SafeCourierAccount | null>(null);
+  const [defaultCourier, setDefaultCourier] = useState<CourierProv | null>(null);
+  const [courierMetrics, setCourierMetrics] = useState<
+    Array<{ provider: string; totalParcels: number; delivered: number; returned: number; deliverySuccessRate: number; totalCod: number }>
+  >([]);
 
   const [steadfastEditing, setSteadfastEditing] = useState(false);
   const [steadfastKey, setSteadfastKey] = useState('');
@@ -120,8 +131,22 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
   const [savingPathao, setSavingPathao] = useState(false);
   const [testingPathao, setTestingPathao] = useState(false);
 
+  // RedX & Carrybee states
+  const [redxToken, setRedxToken] = useState('');
+  const [redxSandbox, setRedxSandbox] = useState(false);
+  const [savingRedx, setSavingRedx] = useState(false);
+  const [testingRedx, setTestingRedx] = useState(false);
+
+  const [carrybeeClientId, setCarrybeeClientId] = useState('');
+  const [carrybeeClientSecret, setCarrybeeClientSecret] = useState('');
+  const [carrybeeContext, setCarrybeeContext] = useState('');
+  const [carrybeeStoreId, setCarrybeeStoreId] = useState('');
+  const [carrybeeSandbox, setCarrybeeSandbox] = useState(false);
+  const [savingCarrybee, setSavingCarrybee] = useState(false);
+  const [testingCarrybee, setTestingCarrybee] = useState(false);
+
   const [togglingCourier, setTogglingCourier] = useState<string | null>(null);
-  const [confirmCourierDisconnect, setConfirmCourierDisconnect] = useState<'steadfast' | 'pathao' | null>(null);
+  const [confirmCourierDisconnect, setConfirmCourierDisconnect] = useState<CourierProv | null>(null);
   const [copiedCred, setCopiedCred] = useState<string | null>(null);
 
   const [shipments, setShipments] = useState<
@@ -135,6 +160,22 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
       created_at: string;
     }>
   >([]);
+
+  // Store Integrations state
+  const [storeIntegrations, setStoreIntegrations] = useState<StoreIntegration[]>([]);
+  const [baseWebhookUrl, setBaseWebhookUrl] = useState('');
+  const [storeForm, setStoreForm] = useState<
+    Record<
+      'woocommerce' | 'shopify' | 'custom_website',
+      { store_name: string; store_url: string; consumer_key: string; consumer_secret: string; webhook_secret: string; is_active: boolean; sync_orders: boolean; sync_products: boolean }
+    >
+  >({
+    woocommerce: { store_name: 'My WooCommerce Store', store_url: '', consumer_key: '', consumer_secret: '', webhook_secret: '', is_active: true, sync_orders: true, sync_products: false },
+    shopify: { store_name: 'My Shopify Store', store_url: '', consumer_key: '', consumer_secret: '', webhook_secret: '', is_active: true, sync_orders: true, sync_products: false },
+    custom_website: { store_name: 'My Custom Website', store_url: '', consumer_key: '', consumer_secret: '', webhook_secret: '', is_active: true, sync_orders: true, sync_products: false },
+  });
+  const [savingStore, setSavingStore] = useState<string | null>(null);
+  const [syncingStore, setSyncingStore] = useState<string | null>(null);
 
   // Meta CAPI state
   const [pixelId, setPixelId] = useState('');
@@ -153,9 +194,9 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
     setLoading(true);
     setError('');
     try {
-      const [soc, cour, capi, diag] = await Promise.all([
+      const [soc, cour, capi, diag, perfRes, storeRes] = await Promise.all([
         apiFetch<NonNullable<typeof socialData>>(`/api/businesses/${business.id}/social`, { businessId: business.id }),
-        apiFetch<{ accounts: SafeCourierAccount[]; defaultProvider?: 'steadfast' | 'pathao' | null; shipments: typeof shipments }>(
+        apiFetch<{ accounts: SafeCourierAccount[]; defaultProvider?: CourierProv | null; shipments: typeof shipments }>(
           `/api/businesses/${business.id}/couriers`,
           { businessId: business.id }
         ),
@@ -165,16 +206,54 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
         apiFetch<NonNullable<typeof webhookDiag>>(`/api/businesses/${business.id}/social/webhook-status`, {
           businessId: business.id,
         }).catch(() => null),
+        apiFetch<{ metrics: typeof courierMetrics }>(`/api/businesses/${business.id}/couriers/performance`, {
+          businessId: business.id,
+        }).catch(() => ({ metrics: [] })),
+        apiFetch<{ integrations: StoreIntegration[]; baseWebhookUrl: string }>(
+          `/api/businesses/${business.id}/store-integrations`,
+          { businessId: business.id }
+        ).catch(() => ({ integrations: [], baseWebhookUrl: '' })),
       ]);
       setSocialData(soc);
       setWebhookDiag(diag);
       setShipments(cour.shipments || []);
       setDefaultCourier(cour.defaultProvider || null);
+      setCourierMetrics(perfRes.metrics || []);
+      setStoreIntegrations(storeRes.integrations || []);
+      setBaseWebhookUrl(storeRes.baseWebhookUrl || '');
+
+      for (const st of storeRes.integrations || []) {
+        setStoreForm((prev) => ({
+          ...prev,
+          [st.platform]: {
+            ...prev[st.platform],
+            store_name: st.store_name || prev[st.platform].store_name,
+            store_url: st.store_url || '',
+            is_active: st.is_active !== false,
+            sync_orders: st.sync_orders !== false,
+            sync_products: Boolean(st.sync_products),
+          },
+        }));
+      }
 
       const sfAcc = (cour.accounts || []).find((a) => a.provider === 'steadfast') || null;
       const ptAcc = (cour.accounts || []).find((a) => a.provider === 'pathao') || null;
+      const rxAcc = (cour.accounts || []).find((a) => a.provider === 'redx') || null;
+      const cbAcc = (cour.accounts || []).find((a) => a.provider === 'carrybee') || null;
       setSteadfastAccount(sfAcc);
       setPathaoAccount(ptAcc);
+      setRedxAccount(rxAcc);
+      setCarrybeeAccount(cbAcc);
+
+      if (rxAcc) {
+        setRedxSandbox(Boolean(rxAcc.is_sandbox));
+      }
+      if (cbAcc) {
+        setCarrybeeClientId(cbAcc.client_id || '');
+        setCarrybeeContext(cbAcc.username || '');
+        setCarrybeeStoreId(cbAcc.store_id || '');
+        setCarrybeeSandbox(Boolean(cbAcc.is_sandbox));
+      }
 
       if (!sfAcc) {
         setSteadfastEditing(true);
@@ -506,8 +585,57 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
     }
   };
 
+  const saveRedx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setSavingRedx(true);
+    try {
+      await apiFetch(`/api/businesses/${business.id}/couriers`, {
+        method: 'PUT',
+        businessId: business.id,
+        body: JSON.stringify({ provider: 'redx', api_key: redxToken, is_sandbox: redxSandbox }),
+      });
+      setRedxToken('');
+      setNotice(lang === 'bn' ? 'RedX কুরিয়ার সেভ হয়েছে।' : 'RedX Courier credentials saved securely.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save RedX.');
+    } finally {
+      setSavingRedx(false);
+    }
+  };
+
+  const saveCarrybee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setSavingCarrybee(true);
+    try {
+      await apiFetch(`/api/businesses/${business.id}/couriers`, {
+        method: 'PUT',
+        businessId: business.id,
+        body: JSON.stringify({
+          provider: 'carrybee',
+          client_id: carrybeeClientId,
+          client_secret: carrybeeClientSecret,
+          username: carrybeeContext,
+          store_id: carrybeeStoreId,
+          is_sandbox: carrybeeSandbox,
+        }),
+      });
+      setCarrybeeClientSecret('');
+      setNotice(lang === 'bn' ? 'Carrybee কুরিয়ার সেভ হয়েছে।' : 'Carrybee Courier credentials saved securely.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Carrybee.');
+    } finally {
+      setSavingCarrybee(false);
+    }
+  };
+
   const updateCourierState = async (
-    provider: 'steadfast' | 'pathao',
+    provider: CourierProv,
     patch: { is_active?: boolean; is_default?: boolean }
   ) => {
     setError('');
@@ -526,9 +654,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
             : `${provider.toUpperCase()} set as your Default Courier.`
         );
       } else {
-        setNotice(
-          `${provider.toUpperCase()} ${patch.is_active ? 'activated' : 'deactivated'}.`
-        );
+        setNotice(`${provider.toUpperCase()} ${patch.is_active ? 'activated' : 'deactivated'}.`);
       }
       await loadData();
     } catch (err) {
@@ -538,7 +664,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
     }
   };
 
-  const disconnectCourier = async (provider: 'steadfast' | 'pathao') => {
+  const disconnectCourier = async (provider: CourierProv) => {
     setConfirmCourierDisconnect(null);
     setError('');
     setNotice('');
@@ -553,7 +679,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
         setSteadfastSecret('');
         setRevealedSteadfast(null);
         setSteadfastEditing(true);
-      } else {
+      } else if (provider === 'pathao') {
         setPathaoClientId('');
         setPathaoClientSecret('');
         setPathaoUsername('');
@@ -561,6 +687,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
         setPathaoStoreId('');
         setRevealedPathao(null);
         setPathaoEditing(true);
+      } else if (provider === 'redx') {
+        setRedxToken('');
+      } else {
+        setCarrybeeClientId('');
+        setCarrybeeClientSecret('');
+        setCarrybeeContext('');
+        setCarrybeeStoreId('');
       }
       setNotice(
         lang === 'bn'
@@ -575,11 +708,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
     }
   };
 
-  const testCourier = async (provider: 'steadfast' | 'pathao') => {
+  const testCourier = async (provider: CourierProv) => {
     setError('');
     setNotice('');
     if (provider === 'steadfast') setTestingSteadfast(true);
-    else setTestingPathao(true);
+    else if (provider === 'pathao') setTestingPathao(true);
+    else if (provider === 'redx') setTestingRedx(true);
+    else setTestingCarrybee(true);
     try {
       const res = await apiFetch<{ ok: boolean; message: string }>(
         `/api/businesses/${business.id}/couriers/${provider}/test`,
@@ -590,8 +725,61 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
       setError(err instanceof Error ? err.message : `Failed to verify ${provider} connection.`);
     } finally {
       if (provider === 'steadfast') setTestingSteadfast(false);
-      else setTestingPathao(false);
+      else if (provider === 'pathao') setTestingPathao(false);
+      else if (provider === 'redx') setTestingRedx(false);
+      else setTestingCarrybee(false);
     }
+  };
+
+  const saveStoreIntegration = async (platform: 'woocommerce' | 'shopify' | 'custom_website') => {
+    setSavingStore(platform);
+    setError('');
+    setNotice('');
+    try {
+      const f = storeForm[platform];
+      await apiFetch(`/api/businesses/${business.id}/store-integrations`, {
+        method: 'PUT',
+        businessId: business.id,
+        body: JSON.stringify({ platform, ...f }),
+      });
+      setStoreForm((prev) => ({
+        ...prev,
+        [platform]: { ...prev[platform], consumer_key: '', consumer_secret: '', webhook_secret: '' },
+      }));
+      setNotice(`${platform.replace('_', ' ').toUpperCase()} integration saved!`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save store integration.');
+    } finally {
+      setSavingStore(null);
+    }
+  };
+
+  const syncStoreOrders = async (platform: 'woocommerce' | 'shopify' | 'custom_website') => {
+    setSyncingStore(platform);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{ ok: boolean; importedCount: number; message?: string }>(
+        `/api/businesses/${business.id}/store-integrations/${platform}/sync`,
+        { method: 'POST', businessId: business.id }
+      );
+      setNotice(res.message || `Synced ${res.importedCount} new order(s) from ${platform}!`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Store order sync failed.');
+    } finally {
+      setSyncingStore(null);
+    }
+  };
+
+  const deleteStoreIntegration = async (platform: string) => {
+    await apiFetch(`/api/businesses/${business.id}/store-integrations/${platform}`, {
+      method: 'DELETE',
+      businessId: business.id,
+    });
+    setNotice(`${platform.toUpperCase()} disconnected.`);
+    await loadData();
   };
 
   const saveCapi = async (e: React.FormEvent) => {
@@ -656,7 +844,8 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
           {(
             [
               ['social', 'Social Media (FB/IG/WA)'],
-              ['courier', 'Steadfast & Pathao'],
+              ['courier', 'Couriers (4)'],
+              ['store', 'Website & Store'],
               ['capi', 'Meta CAPI'],
             ] as const
           ).map(([k, label]) => (
@@ -973,9 +1162,16 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              {(['steadfast', 'pathao'] as const).map((prov) => {
-                const acc = prov === 'steadfast' ? steadfastAccount : pathaoAccount;
+            <div className="flex flex-wrap items-center gap-2">
+              {(['steadfast', 'pathao', 'redx', 'carrybee'] as const).map((prov) => {
+                const acc =
+                  prov === 'steadfast'
+                    ? steadfastAccount
+                    : prov === 'pathao'
+                    ? pathaoAccount
+                    : prov === 'redx'
+                    ? redxAccount
+                    : carrybeeAccount;
                 const isDef = defaultCourier === prov;
                 const isActive = Boolean(acc?.is_active);
                 return (
@@ -1598,7 +1794,127 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
                 </form>
               )}
             </div>
+
+            {/* REDX CARD */}
+            <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-display font-bold text-sm text-slate-900 dark:text-white">
+                  <Truck className="w-4 h-4 text-red-600" />
+                  <span>RedX Courier API</span>
+                </div>
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${redxAccount?.has_api_key ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400' : 'bg-slate-100 text-slate-500'}`}>
+                  {redxAccount?.has_api_key ? (redxAccount.is_active ? 'Active' : 'Inactive') : 'Not Connected'}
+                </span>
+              </div>
+              <form onSubmit={saveRedx} className="space-y-3 text-xs">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">Bearer Access Token *</label>
+                  <input
+                    type="password"
+                    required={!redxAccount?.has_api_key}
+                    placeholder={redxAccount?.has_api_key ? '•••••••••••• (paste new token to update)' : 'Paste RedX Bearer Token'}
+                    value={redxToken}
+                    onChange={(e) => setRedxToken(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  />
+                </div>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={redxSandbox} onChange={(e) => setRedxSandbox(e.target.checked)} />
+                  <span>Sandbox Mode</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="submit" disabled={savingRedx} className="px-4 py-2 rounded-xl bg-red-600 text-white font-semibold hover:bg-red-700 disabled:opacity-60">
+                    {savingRedx ? 'Saving...' : 'Save RedX'}
+                  </button>
+                  {redxAccount?.has_api_key && (
+                    <>
+                      <button type="button" disabled={testingRedx} onClick={() => void testCourier('redx')} className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 font-semibold">
+                        {testingRedx ? 'Testing...' : 'Test Connection'}
+                      </button>
+                      <button type="button" onClick={() => void disconnectCourier('redx')} className="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 font-semibold ml-auto">
+                        Disconnect
+                      </button>
+                    </>
+                  )}
+                </div>
+              </form>
+            </div>
+
+            {/* CARRYBEE CARD */}
+            <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-display font-bold text-sm text-slate-900 dark:text-white">
+                  <Truck className="w-4 h-4 text-amber-500" />
+                  <span>Carrybee Courier API</span>
+                </div>
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${carrybeeAccount?.has_client_secret ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400' : 'bg-slate-100 text-slate-500'}`}>
+                  {carrybeeAccount?.has_client_secret ? (carrybeeAccount.is_active ? 'Active' : 'Inactive') : 'Not Connected'}
+                </span>
+              </div>
+              <form onSubmit={saveCarrybee} className="space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input type="text" required placeholder="Client ID *" value={carrybeeClientId} onChange={(e) => setCarrybeeClientId(e.target.value)} className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono" />
+                  <input type="password" required={!carrybeeAccount?.has_client_secret} placeholder={carrybeeAccount?.has_client_secret ? 'Leave blank to keep secret' : 'Client Secret *'} value={carrybeeClientSecret} onChange={(e) => setCarrybeeClientSecret(e.target.value)} className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono" />
+                  <input type="text" placeholder="Client Context (optional)" value={carrybeeContext} onChange={(e) => setCarrybeeContext(e.target.value)} className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono" />
+                  <input type="text" required placeholder="Store ID *" value={carrybeeStoreId} onChange={(e) => setCarrybeeStoreId(e.target.value)} className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono" />
+                </div>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={carrybeeSandbox} onChange={(e) => setCarrybeeSandbox(e.target.checked)} />
+                  <span>Sandbox Mode</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="submit" disabled={savingCarrybee} className="px-4 py-2 rounded-xl bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-60">
+                    {savingCarrybee ? 'Saving...' : 'Save Carrybee'}
+                  </button>
+                  {carrybeeAccount?.has_client_secret && (
+                    <>
+                      <button type="button" disabled={testingCarrybee} onClick={() => void testCourier('carrybee')} className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 font-semibold">
+                        {testingCarrybee ? 'Testing...' : 'Test Connection'}
+                      </button>
+                      <button type="button" onClick={() => void disconnectCourier('carrybee')} className="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 font-semibold ml-auto">
+                        Disconnect
+                      </button>
+                    </>
+                  )}
+                </div>
+              </form>
+            </div>
           </div>
+
+          {courierMetrics.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card space-y-3">
+              <h2 className="text-sm font-display font-bold flex items-center gap-2">
+                <BarChart3 className="w-4 h-4 text-[#5B35F5]" />
+                <span>Courier Delivery Success Rate &amp; COD Analytics</span>
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#E6E0FF] dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-2 px-3">Courier</th>
+                      <th className="py-2 px-3 text-right">Parcels</th>
+                      <th className="py-2 px-3 text-right">Delivered</th>
+                      <th className="py-2 px-3 text-right">Returned</th>
+                      <th className="py-2 px-3 text-right">Success Rate</th>
+                      <th className="py-2 px-3 text-right">COD Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E6E0FF]/50 dark:divide-slate-800">
+                    {courierMetrics.map((m) => (
+                      <tr key={m.provider}>
+                        <td className="py-2 px-3 font-bold uppercase">{m.provider}</td>
+                        <td className="py-2 px-3 text-right tabular-nums font-mono">{m.totalParcels}</td>
+                        <td className="py-2 px-3 text-right tabular-nums font-mono text-emerald-600">{m.delivered}</td>
+                        <td className="py-2 px-3 text-right tabular-nums font-mono text-rose-600">{m.returned}</td>
+                        <td className="py-2 px-3 text-right tabular-nums font-bold">{m.deliverySuccessRate}%</td>
+                        <td className="py-2 px-3 text-right tabular-nums font-semibold">{formatMoney(m.totalCod)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card">
             <h2 className="text-sm font-display font-bold mb-3">Parcel Bookings &amp; Live Tracking</h2>
@@ -1644,6 +1960,130 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ business, la
               </div>
             )}
           </div>
+        </div>
+      ) : section === 'store' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          {(
+            [
+              { key: 'woocommerce', title: 'WooCommerce Store', desc: 'Sync WooCommerce REST API orders & receive live order webhooks.', keyLabel: 'Consumer Key (ck_...)', secLabel: 'Consumer Secret (cs_...)' },
+              { key: 'shopify', title: 'Shopify Store', desc: 'Connect Shopify Admin API access token & real-time order webhooks.', keyLabel: 'API Key / Store Handle', secLabel: 'Admin API Token (shpat_...)' },
+              { key: 'custom_website', title: 'Custom Website Webhook', desc: 'Receive signed HMAC order JSON webhooks from any custom storefront.', keyLabel: 'API Key (Optional)', secLabel: 'API Secret (Optional)' },
+            ] as const
+          ).map((item) => {
+            const saved = storeIntegrations.find((s) => s.platform === item.key);
+            const f = storeForm[item.key];
+            const whUrl = saved?.webhook_url || (baseWebhookUrl ? `${baseWebhookUrl}/${item.key}` : '');
+            return (
+              <div key={item.key} className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card space-y-3 text-xs flex flex-col justify-between">
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-display font-bold text-sm text-slate-900 dark:text-white">
+                      {item.key === 'custom_website' ? <Globe className="w-4 h-4 text-[#5B35F5]" /> : <Store className="w-4 h-4 text-[#5B35F5]" />}
+                      <span>{item.title}</span>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${saved?.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
+                      {saved ? (saved.is_active ? 'Connected' : 'Paused') : 'Not Setup'}
+                    </span>
+                  </div>
+                  <p className="text-slate-500">{item.desc}</p>
+
+                  <input
+                    type="text"
+                    placeholder="Store Display Name"
+                    value={f.store_name}
+                    onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], store_name: e.target.value } }))}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                  <input
+                    type="url"
+                    placeholder="https://yourstore.com"
+                    value={f.store_url}
+                    onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], store_url: e.target.value } }))}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  />
+                  <input
+                    type="password"
+                    placeholder={saved?.has_consumer_key ? 'Key saved (paste to rotate)' : item.keyLabel}
+                    value={f.consumer_key}
+                    onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], consumer_key: e.target.value } }))}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  />
+                  <input
+                    type="password"
+                    placeholder={saved?.has_consumer_secret ? 'Secret saved (paste to rotate)' : item.secLabel}
+                    value={f.consumer_secret}
+                    onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], consumer_secret: e.target.value } }))}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  />
+                  <input
+                    type="password"
+                    placeholder={saved?.has_webhook_secret ? 'HMAC Webhook Secret saved' : 'HMAC Webhook Secret (auto-generated if blank)'}
+                    value={f.webhook_secret}
+                    onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], webhook_secret: e.target.value } }))}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  />
+                  <div className="flex flex-wrap gap-3">
+                    <label className="flex items-center gap-1.5 font-semibold">
+                      <input type="checkbox" checked={f.is_active} onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], is_active: e.target.checked } }))} />
+                      <span>Active</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 font-semibold">
+                      <input type="checkbox" checked={f.sync_orders} onChange={(e) => setStoreForm((p) => ({ ...p, [item.key]: { ...p[item.key], sync_orders: e.target.checked } }))} />
+                      <span>Sync Orders</span>
+                    </label>
+                  </div>
+
+                  {whUrl && (
+                    <div className="rounded-xl bg-[#F8F9FC] dark:bg-slate-950 border border-[#E6E0FF] dark:border-slate-800 p-2.5 flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] truncate text-slate-600 dark:text-slate-300">{whUrl}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(whUrl);
+                          setCopiedCred(`st-${item.key}`);
+                          setTimeout(() => setCopiedCred(null), 1500);
+                        }}
+                        className="text-[#5B35F5] shrink-0"
+                      >
+                        {copiedCred === `st-${item.key}` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={savingStore === item.key}
+                    onClick={() => void saveStoreIntegration(item.key)}
+                    className="px-3.5 py-2 rounded-xl bg-[#5B35F5] text-white font-semibold hover:bg-[#4924DE] disabled:opacity-60"
+                  >
+                    {savingStore === item.key ? 'Saving...' : 'Save'}
+                  </button>
+                  {saved && item.key !== 'custom_website' && (
+                    <button
+                      type="button"
+                      disabled={syncingStore === item.key}
+                      onClick={() => void syncStoreOrders(item.key)}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 font-semibold hover:bg-[#F3F0FF] dark:hover:bg-slate-800"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingStore === item.key ? 'animate-spin' : ''}`} />
+                      <span>Sync Orders</span>
+                    </button>
+                  )}
+                  {saved && (
+                    <button
+                      type="button"
+                      onClick={() => void deleteStoreIntegration(item.key)}
+                      className="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 font-semibold ml-auto"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

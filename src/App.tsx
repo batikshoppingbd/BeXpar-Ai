@@ -4,6 +4,7 @@ import {
   Bot,
   Coins,
   LayoutDashboard,
+  LayoutTemplate,
   Loader2,
   LogOut,
   Menu,
@@ -17,6 +18,7 @@ import {
   Store,
   Sun,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { apiFetch } from './lib/api';
@@ -27,6 +29,7 @@ import { SupabaseWizard } from './components/setup/SupabaseWizard';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { LandingPage } from './components/public/LandingPage';
 import { PublicStorePage } from './components/public/PublicStorePage';
+import { PublicLandingPageView } from './components/public/PublicLandingPageView';
 import { BusinessSetupWizard } from './components/setup/BusinessSetupWizard';
 import { BootstrapAdminModal } from './components/setup/BootstrapAdminModal';
 import { OfflineIndicator, PWAInstallButton } from './components/pwa/PWAControls';
@@ -40,6 +43,8 @@ import { AiStudioView } from './components/user/AiStudioView';
 import { IntegrationsView } from './components/user/IntegrationsView';
 import { WalletAndBillingView } from './components/user/WalletAndBillingView';
 import { AnalyticsView } from './components/user/AnalyticsView';
+import { AccountingView } from './components/user/AccountingView';
+import { LandingBuilderView } from './components/user/LandingBuilderView';
 import { UserSettingsView } from './components/user/UserSettingsView';
 import { AdminPanel } from './components/admin/AdminPanel';
 
@@ -47,9 +52,11 @@ type UserTab =
   | 'dashboard'
   | 'inbox'
   | 'orders'
-  | 'products'
   | 'store'
+  | 'landing'
+  | 'products'
   | 'customers'
+  | 'accounting'
   | 'ai'
   | 'integrations'
   | 'analytics'
@@ -77,6 +84,18 @@ export default function App() {
   const [publicStoreId, setPublicStoreId] = useState<string | null>(() => {
     try {
       return new URLSearchParams(window.location.search).get('store');
+    } catch {
+      return null;
+    }
+  });
+  const [publicLandingSlug, setPublicLandingSlug] = useState<string | null>(() => {
+    try {
+      const q = new URLSearchParams(window.location.search).get('landing');
+      if (q) return q;
+      if (window.location.pathname.startsWith('/p/')) {
+        return window.location.pathname.slice(3).replace(/^\/+|\/+$/g, '') || null;
+      }
+      return null;
     } catch {
       return null;
     }
@@ -219,6 +238,29 @@ export default function App() {
           initialSchemaReady={system?.schemaReady}
           initialError={system?.schemaError}
           onConnected={() => void boot()}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  // 1a. Public Single-Product Landing Page (?landing=slug or /p/slug)
+  if (publicLandingSlug) {
+    return (
+      <>
+        <PublicLandingPageView
+          slug={publicLandingSlug}
+          onExit={() => {
+            setPublicLandingSlug(null);
+            try {
+              const url = new URL(window.location.href);
+              url.searchParams.delete('landing');
+              const nextPath = url.pathname.startsWith('/p/') ? '/' : url.pathname;
+              window.history.replaceState({}, '', nextPath + url.search);
+            } catch {
+              // ignore history errors
+            }
+          }}
         />
         <OfflineIndicator />
       </>
@@ -393,8 +435,10 @@ export default function App() {
     { id: 'inbox', label: t(lang, 'inbox'), icon: <MessageSquare className="w-4 h-4" /> },
     { id: 'orders', label: t(lang, 'orders'), icon: <ShoppingBag className="w-4 h-4" /> },
     { id: 'store', label: t(lang, 'miniStore'), icon: <Store className="w-4 h-4" /> },
+    { id: 'landing', label: t(lang, 'landingBuilder'), icon: <LayoutTemplate className="w-4 h-4" /> },
     { id: 'products', label: t(lang, 'products'), icon: <Package className="w-4 h-4" /> },
     { id: 'customers', label: t(lang, 'customers'), icon: <Users className="w-4 h-4" /> },
+    { id: 'accounting', label: t(lang, 'accounting'), icon: <Wallet className="w-4 h-4" /> },
     { id: 'ai', label: t(lang, 'aiStudio'), icon: <Bot className="w-4 h-4" /> },
     { id: 'integrations', label: t(lang, 'integrations'), icon: <Share2 className="w-4 h-4" /> },
     { id: 'analytics', label: t(lang, 'analytics'), icon: <BarChart3 className="w-4 h-4" /> },
@@ -610,8 +654,10 @@ export default function App() {
                   onPreviewStore={(id) => setPreviewStoreId(id)}
                 />
               )}
+              {activeTab === 'landing' && <LandingBuilderView business={activeBusiness} lang={lang} />}
               {activeTab === 'products' && <ProductsView business={activeBusiness} lang={lang} />}
               {activeTab === 'customers' && <CustomersView business={activeBusiness} lang={lang} />}
+              {activeTab === 'accounting' && <AccountingView business={activeBusiness} lang={lang} />}
               {activeTab === 'ai' && <AiStudioView business={activeBusiness} lang={lang} />}
               {activeTab === 'integrations' && <IntegrationsView business={activeBusiness} lang={lang} />}
               {activeTab === 'analytics' && <AnalyticsView business={activeBusiness} lang={lang} />}

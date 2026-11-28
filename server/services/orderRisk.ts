@@ -4,6 +4,8 @@ import { checkSteadfastFraudByPhone, normalizeBdPhone, type CourierFraudStats } 
 export interface RiskEvaluation {
   riskLevel: 'low' | 'medium' | 'high';
   reasons: string[];
+  isDuplicate: boolean;
+  duplicateOrderCount: number;
   courierStats?: CourierFraudStats;
 }
 
@@ -40,6 +42,9 @@ export async function evaluateOrderRisk(params: {
   ]);
 
   const priorOrders = (priorRes.data || []).filter((o) => !params.excludeOrderId || o.id !== params.excludeOrderId);
+  const activePriorCount = priorOrders.filter((o) => !['cancelled', 'returned', 'refunded'].includes(o.order_status)).length;
+  const recent24h = priorOrders.filter((o) => Date.now() - new Date(o.created_at).getTime() < 24 * 60 * 60 * 1000);
+  const isDuplicate = recent24h.length > 0;
 
   if (priorOrders.length > 0) {
     const recent15Min = priorOrders.filter(
@@ -48,6 +53,8 @@ export async function evaluateOrderRisk(params: {
     if (recent15Min.length >= 1) {
       score += 2;
       reasons.push(`Repeated order attempt within 15 minutes (${recent15Min.length} prior)`);
+    } else if (isDuplicate) {
+      reasons.push(`Duplicate phone detected: ${recent24h.length} order(s) placed in last 24h`);
     }
 
     const cancelledCount = priorOrders.filter((o) => o.order_status === 'cancelled').length;
@@ -98,5 +105,5 @@ export async function evaluateOrderRisk(params: {
   if (score >= 4) riskLevel = 'high';
   else if (score >= 2) riskLevel = 'medium';
 
-  return { riskLevel, reasons, courierStats };
+  return { riskLevel, reasons, isDuplicate, duplicateOrderCount: activePriorCount, courierStats };
 }

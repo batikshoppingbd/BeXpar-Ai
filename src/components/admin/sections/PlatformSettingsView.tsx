@@ -44,6 +44,7 @@ export const PlatformSettingsView: React.FC<{
     yearly_price: 9900,
     coin_allocation: 2000,
     max_products: 200,
+    max_orders: 500,
     max_staff: 3,
     max_channels: 3,
     ai_usage_limit: 10000,
@@ -585,6 +586,7 @@ export const PlatformSettingsView: React.FC<{
                   yearly_price: 9900,
                   coin_allocation: 2000,
                   max_products: 200,
+                  max_orders: 500,
                   max_staff: 3,
                   max_channels: 3,
                   ai_usage_limit: 10000,
@@ -599,7 +601,7 @@ export const PlatformSettingsView: React.FC<{
             className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card space-y-3 text-xs"
           >
             <h3 className="text-sm font-display font-bold text-[#101536] dark:text-white">Create Subscription Plan</h3>
-            <div className="grid grid-cols-2 md:grid-cols-6 gap-2.5">
+            <div className="grid grid-cols-2 md:grid-cols-7 gap-2.5">
               <input
                 type="text"
                 required
@@ -637,6 +639,14 @@ export const PlatformSettingsView: React.FC<{
                 onChange={(e) => setNewPlan({ ...newPlan, max_products: Number(e.target.value) })}
                 className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-[#F8F9FC] dark:bg-slate-950"
               />
+              <input
+                type="number"
+                placeholder="Max Orders / mo"
+                title="Max Orders per month (0 = unlimited)"
+                value={newPlan.max_orders}
+                onChange={(e) => setNewPlan({ ...newPlan, max_orders: Number(e.target.value) })}
+                className="px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-[#F8F9FC] dark:bg-slate-950"
+              />
               <button type="submit" className="px-4 py-2 rounded-xl bg-[#5B35F5] text-white font-semibold hover:bg-[#4520D9]">
                 Add Plan
               </button>
@@ -660,9 +670,10 @@ export const PlatformSettingsView: React.FC<{
                   {formatMoney(Number(p.monthly_price || 0))}{' '}
                   <span className="text-xs font-normal text-[#7C8499]">/ month</span>
                 </div>
-                <div className="grid grid-cols-2 gap-2 text-[11px] text-[#7C8499]">
+                <div className="grid grid-cols-2 gap-2 text-[11px] text-[#7C8499] tabular-nums">
                   <div>Coins: {Number(p.coin_allocation || 0).toLocaleString()}</div>
                   <div>Products: {Number(p.max_products || 0)}</div>
+                  <div>Orders/mo: {Number(p.max_orders || 0) || '∞'}</div>
                   <div>Staff: {Number(p.max_staff || 0)}</div>
                   <div>Channels: {Number(p.max_channels || 0)}</div>
                 </div>
@@ -1419,6 +1430,7 @@ export const PlatformSettingsView: React.FC<{
                   yearly_price: Number(editingPlan.yearly_price),
                   coin_allocation: Number(editingPlan.coin_allocation),
                   max_products: Number(editingPlan.max_products),
+                  max_orders: Number(editingPlan.max_orders || 0),
                   max_staff: Number(editingPlan.max_staff),
                   max_channels: Number(editingPlan.max_channels),
                 }),
@@ -1463,6 +1475,15 @@ export const PlatformSettingsView: React.FC<{
                   type="number"
                   value={Number(editingPlan.max_products || 0)}
                   onChange={(e) => setEditingPlan({ ...editingPlan, max_products: Number(e.target.value) })}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Max Orders / Month (0 = ∞)</label>
+                <input
+                  type="number"
+                  value={Number(editingPlan.max_orders || 0)}
+                  onChange={(e) => setEditingPlan({ ...editingPlan, max_orders: Number(e.target.value) })}
                   className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
               </div>

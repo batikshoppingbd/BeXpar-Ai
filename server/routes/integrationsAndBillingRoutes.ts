@@ -5,9 +5,12 @@ import { processCustomerMessageWithAi } from '../ai/customerAgent.ts';
 import { requireAuth, requireBusinessAccess, requireFeature, type AuthedRequest } from '../middleware/auth.ts';
 import {
   bookCourierParcel,
+  bulkBookCourierParcels,
   checkSteadfastFraudByPhone,
+  type CourierProvider,
   disconnectBusinessCourier,
   getBusinessCourierOverview,
+  getCourierPerformanceMetrics,
   refreshCourierTracking,
   revealBusinessCourierCredentials,
   saveBusinessCourierAccount,
@@ -15,6 +18,7 @@ import {
   testCourierConnection,
   updateBusinessCourierState,
 } from '../services/courierService.ts';
+import { triggerOrderEventSms } from '../services/automationService.ts';
 import { evaluateOrderRisk } from '../services/orderRisk.ts';
 import {
   listActiveCatalogGateways,
@@ -1119,8 +1123,8 @@ router.put('/businesses/:businessId/couriers', requireAuth, requireBusinessAcces
 
 router.post('/businesses/:businessId/couriers/:provider/reveal', requireAuth, requireBusinessAccess('settings'), requireFeature('courier'), async (req: AuthedRequest, res) => {
   try {
-    const provider = req.params.provider;
-    if (provider !== 'steadfast' && provider !== 'pathao') {
+    const provider = req.params.provider as CourierProvider;
+    if (!['steadfast', 'pathao', 'redx', 'carrybee'].includes(provider)) {
       return res.status(400).json({ error: 'Invalid courier provider.' });
     }
     const credentials = await revealBusinessCourierCredentials(req.businessId!, provider);
@@ -1142,8 +1146,8 @@ router.post('/businesses/:businessId/couriers/:provider/reveal', requireAuth, re
 
 router.patch('/businesses/:businessId/couriers/:provider', requireAuth, requireBusinessAccess('settings'), requireFeature('courier'), async (req: AuthedRequest, res) => {
   try {
-    const provider = req.params.provider;
-    if (provider !== 'steadfast' && provider !== 'pathao') {
+    const provider = req.params.provider as CourierProvider;
+    if (!['steadfast', 'pathao', 'redx', 'carrybee'].includes(provider)) {
       return res.status(400).json({ error: 'Invalid courier provider.' });
     }
     const { is_active, is_default } = req.body as { is_active?: boolean; is_default?: boolean };
@@ -1170,8 +1174,8 @@ router.patch('/businesses/:businessId/couriers/:provider', requireAuth, requireB
 
 router.delete('/businesses/:businessId/couriers/:provider', requireAuth, requireBusinessAccess('settings'), requireFeature('courier'), async (req: AuthedRequest, res) => {
   try {
-    const provider = req.params.provider;
-    if (provider !== 'steadfast' && provider !== 'pathao') {
+    const provider = req.params.provider as CourierProvider;
+    if (!['steadfast', 'pathao', 'redx', 'carrybee'].includes(provider)) {
       return res.status(400).json({ error: 'Invalid courier provider.' });
     }
     const result = await disconnectBusinessCourier(req.businessId!, provider);
@@ -1193,8 +1197,8 @@ router.delete('/businesses/:businessId/couriers/:provider', requireAuth, require
 
 router.post('/businesses/:businessId/couriers/:provider/test', requireAuth, requireBusinessAccess('settings'), requireFeature('courier'), async (req: AuthedRequest, res) => {
   try {
-    const provider = req.params.provider;
-    if (provider !== 'steadfast' && provider !== 'pathao') {
+    const provider = req.params.provider as CourierProvider;
+    if (!['steadfast', 'pathao', 'redx', 'carrybee'].includes(provider)) {
       return res.status(400).json({ error: 'Invalid courier provider.' });
     }
     const result = await testCourierConnection(req.businessId!, provider);
@@ -1204,26 +1208,34 @@ router.post('/businesses/:businessId/couriers/:provider/test', requireAuth, requ
   }
 });
 
+router.get('/businesses/:businessId/couriers/performance', requireAuth, requireBusinessAccess('analytics'), async (req: AuthedRequest, res) => {
+  try {
+    const metrics = await getCourierPerformanceMetrics(req.businessId!);
+    return res.json({ metrics });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load courier metrics.' });
+  }
+});
+
 router.post('/businesses/:businessId/orders/:orderId/book-courier', requireAuth, requireBusinessAccess('orders'), requireFeature('courier'), async (req: AuthedRequest, res) => {
   try {
     const admin = getSupabaseAdmin();
-    const { provider, cityId, zoneId, itemWeight, note } = req.body as {
-      provider?: 'steadfast' | 'pathao';
+    const { provider, cityId, zoneId, areaName, itemWeight, note } = req.body as {
+      provider?: CourierProvider;
       cityId?: number;
       zoneId?: number;
+      areaName?: string;
       itemWeight?: number;
       note?: string;
     };
-    if (provider && provider !== 'steadfast' && provider !== 'pathao') {
+    if (provider && !['steadfast', 'pathao', 'redx', 'carrybee'].includes(provider)) {
       return res.status(400).json({ error: 'Invalid courier provider.' });
     }
 
-    const { data: order } = await admin
-      .from('orders')
-      .select('*')
-      .eq('id', req.params.orderId)
-      .eq('business_id', req.businessId!)
-      .maybeSingle();
+    const [{ data: order }, { data: biz }] = await Promise.all([
+      admin.from('orders').select('*').eq('id', req.params.orderId).eq('business_id', req.businessId!).maybeSingle(),
+      admin.from('businesses').select('name').eq('id', req.businessId!).maybeSingle(),
+    ]);
 
     if (!order) return res.status(404).json({ error: 'Order not found.' });
 
@@ -1234,17 +1246,49 @@ router.post('/businesses/:businessId/orders/:orderId/book-courier', requireAuth,
       provider,
       recipientName: order.customer_name,
       recipientPhone: order.customer_phone,
-      recipientAddress: order.customer_address,
-      codAmount: order.payment_status === 'paid' ? 0 : Number(order.total_amount),
+      recipientAddress: [order.customer_address, order.thana, order.district].filter(Boolean).join(', '),
+      codAmount: order.payment_status === 'paid' ? 0 : Math.max(0, Number(order.total_amount) - Number(order.advance_payment || 0)),
       note: note || order.notes,
       cityId,
       zoneId,
+      areaName: areaName || order.thana || order.district,
       itemWeight,
+    });
+
+    void triggerOrderEventSms({
+      businessId: req.businessId!,
+      orderId: order.id,
+      eventKey: 'shipped',
+      customerPhone: order.customer_phone,
+      vars: {
+        customer_name: order.customer_name,
+        order_number: order.order_number,
+        total_amount: order.total_amount,
+        status: 'shipped',
+        business_name: biz?.name || 'BeXpar Store',
+        tracking_id: booking.trackingId,
+      },
     });
 
     return res.json(booking);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Parcel booking failed.' });
+  }
+});
+
+router.post('/businesses/:businessId/orders/bulk-book-courier', requireAuth, requireBusinessAccess('orders'), requireFeature('courier'), async (req: AuthedRequest, res) => {
+  try {
+    const { orderIds, provider } = req.body as { orderIds?: string[]; provider?: CourierProvider };
+    if (!Array.isArray(orderIds) || orderIds.length === 0) {
+      return res.status(400).json({ error: 'Select at least one order to book.' });
+    }
+    if (provider && !['steadfast', 'pathao', 'redx', 'carrybee'].includes(provider)) {
+      return res.status(400).json({ error: 'Invalid courier provider.' });
+    }
+    const result = await bulkBookCourierParcels(req.businessId!, orderIds, provider);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Bulk courier booking failed.' });
   }
 });
 

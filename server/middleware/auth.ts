@@ -17,6 +17,18 @@ export interface AuthedRequest extends Request {
   businessId?: string;
   businessRole?: string;
   memberPermissions?: Record<string, boolean>;
+  business?: {
+    id: string;
+    name?: string;
+    owner_id?: string;
+    status?: string;
+    subscription_plan?: {
+      max_products?: number;
+      max_orders?: number;
+      max_staff?: number;
+      max_channels?: number;
+    } | null;
+  };
 }
 
 export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -115,7 +127,7 @@ export function requireBusinessAccess(permissionKey?: string) {
 
       const { data: biz } = await admin
         .from('businesses')
-        .select('id, owner_id, status')
+        .select('id, name, owner_id, status, subscription_plan:subscription_plans(*)')
         .eq('id', businessId)
         .maybeSingle();
 
@@ -127,10 +139,13 @@ export function requireBusinessAccess(permissionKey?: string) {
         return res.status(403).json({ error: `Business account is ${biz.status}.` });
       }
 
+      const businessRecord = biz as unknown as AuthedRequest['business'];
+
       if (biz.owner_id === req.user.id) {
         req.businessId = businessId;
         req.businessRole = 'business_owner';
         req.memberPermissions = { inbox: true, orders: true, products: true, customers: true, analytics: true, settings: true };
+        req.business = businessRecord;
         return next();
       }
 
@@ -153,6 +168,7 @@ export function requireBusinessAccess(permissionKey?: string) {
       req.businessId = businessId;
       req.businessRole = member.role;
       req.memberPermissions = perms;
+      req.business = businessRecord;
       next();
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Authorization error' });

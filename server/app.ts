@@ -5,6 +5,8 @@ import businessRoutes from './routes/businessRoutes.ts';
 import inboxAndAiRoutes from './routes/inboxAndAiRoutes.ts';
 import integrationsAndBillingRoutes from './routes/integrationsAndBillingRoutes.ts';
 import adminRoutes from './routes/adminRoutes.ts';
+import inventoryAccountingRoutes from './routes/inventoryAccountingRoutes.ts';
+import automationAndStoreRoutes from './routes/automationAndStoreRoutes.ts';
 import { loadSupabaseConfig } from './config/supabaseConfig.ts';
 
 export function createApp() {
@@ -27,6 +29,8 @@ export function createApp() {
   app.use('/api', businessRoutes);
   app.use('/api', inboxAndAiRoutes);
   app.use('/api', integrationsAndBillingRoutes);
+  app.use('/api', inventoryAccountingRoutes);
+  app.use('/api', automationAndStoreRoutes);
   app.use('/api/admin', adminRoutes);
 
   app.get('/api/health', (_req, res) => {

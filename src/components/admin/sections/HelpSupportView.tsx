@@ -1,8 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, HelpCircle, Mail, Phone, ShieldCheck } from 'lucide-react';
+import { BookOpen, CheckCircle2, HelpCircle, Loader2, Mail, MessageSquare, Phone, RefreshCw, Send, ShieldCheck } from 'lucide-react';
 import { apiFetch } from '../../../lib/api';
 import type { Lang } from '../../../i18n/translations';
 import type { AdminSectionId } from '../adminTypes';
+import { EmptyState, StatusBadge } from '../ui/AdminPrimitives';
+
+type TicketStatus = 'open' | 'in_progress' | 'resolved' | 'closed';
+
+interface AdminSupportTicket {
+  id: string;
+  business_id: string;
+  subject: string;
+  message: string;
+  category: string;
+  priority: string;
+  status: TicketStatus;
+  admin_reply?: string | null;
+  created_at: string;
+  updated_at?: string;
+  business?: {
+    id: string;
+    name: string;
+    email?: string;
+    owner_id?: string;
+  } | null;
+}
 
 export const HelpSupportView: React.FC<{
   lang: Lang;
@@ -14,12 +36,70 @@ export const HelpSupportView: React.FC<{
     terms_url?: string;
     privacy_url?: string;
   }>({});
+  const [tickets, setTickets] = useState<AdminSupportTicket[]>([]);
+  const [loadingTickets, setLoadingTickets] = useState(true);
+  const [ticketFilter, setTicketFilter] = useState<'all' | TicketStatus>('all');
+  const [draftStatuses, setDraftStatuses] = useState<Record<string, TicketStatus>>({});
+  const [draftReplies, setDraftReplies] = useState<Record<string, string>>({});
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const loadTickets = async () => {
+    setLoadingTickets(true);
+    try {
+      const res = await apiFetch<{ tickets: AdminSupportTicket[] }>('/api/admin/support-tickets');
+      const rows = res.tickets || [];
+      setTickets(rows);
+      const nextStatuses: Record<string, TicketStatus> = {};
+      const nextReplies: Record<string, string> = {};
+      for (const t of rows) {
+        nextStatuses[t.id] = t.status || 'open';
+        nextReplies[t.id] = t.admin_reply || '';
+      }
+      setDraftStatuses(nextStatuses);
+      setDraftReplies(nextReplies);
+    } catch {
+      // keep silent if migration not applied yet
+    } finally {
+      setLoadingTickets(false);
+    }
+  };
 
   useEffect(() => {
     void apiFetch<{ settings: typeof support }>('/api/admin/settings')
       .then((res) => setSupport(res.settings || {}))
       .catch(() => undefined);
+    void loadTickets();
   }, []);
+
+  const handleSaveTicket = async (ticket: AdminSupportTicket) => {
+    setSavingId(ticket.id);
+    setFeedback(null);
+    try {
+      const status = draftStatuses[ticket.id] || ticket.status;
+      const admin_reply = (draftReplies[ticket.id] ?? '').trim();
+      const res = await apiFetch<{ ticket: AdminSupportTicket }>(`/api/admin/support-tickets/${ticket.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, admin_reply }),
+      });
+      setTickets((prev) =>
+        prev.map((item) => (item.id === ticket.id ? { ...item, ...res.ticket, business: item.business } : item))
+      );
+      setFeedback({
+        ok: true,
+        msg: lang === 'bn' ? 'সাপোর্ট টিকেট উত্তর ও স্ট্যাটাস সেভ হয়েছে।' : 'Support ticket reply and status saved.',
+      });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        msg: err instanceof Error ? err.message : 'Failed to update support ticket.',
+      });
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const filteredTickets = tickets.filter((t) => ticketFilter === 'all' || t.status === ticketFilter);
 
   const guides = [
     {
@@ -34,8 +114,8 @@ export const HelpSupportView: React.FC<{
       title: lang === 'bn' ? 'AI প্রোভাইডার ও কয়েন প্রাইসিং' : 'AI Providers & Model Routing',
       desc:
         lang === 'bn'
-          ? 'AI Provider Management থেকে Gemini, OpenAI, বা DeepSeek কী এনক্রিপ্ট করে সেভ করুন এবং Test Connection দিয়ে যাচাই করুন।'
-          : 'Configure encrypted API keys for Gemini, OpenAI, DeepSeek, or custom OpenAI-compatible endpoints, set primary/fallback models, and verify live latency.',
+          ? 'AI Provider Management থেকে Gemini, OpenAI, DeepSeek, বা Groq কী এনক্রিপ্ট করে সেভ করুন এবং Test Connection দিয়ে যাচাই করুন।'
+          : 'Configure encrypted API keys for Gemini, OpenAI, DeepSeek, Groq, or custom OpenAI-compatible endpoints, set primary/fallback models, and verify live latency.',
       target: 'ai' as AdminSectionId,
     },
     {
@@ -69,8 +149,8 @@ export const HelpSupportView: React.FC<{
             </h2>
             <p className="text-xs text-[#7C8499] mt-0.5">
               {lang === 'bn'
-                ? 'প্ল্যাটফর্ম পরিচালনার নির্দেশিকা এবং বর্তমান পাবলিক সাপোর্ট তথ্য।'
-                : 'Operational workflows, security safeguards, and active platform support channels.'}
+                ? 'মার্চেন্ট সাপোর্ট টিকেট, পরিচালনার নির্দেশিকা এবং বর্তমান পাবলিক সাপোর্ট তথ্য।'
+                : 'Manage merchant support tickets, operational workflows, and active platform support channels.'}
             </p>
           </div>
         </div>
@@ -87,6 +167,138 @@ export const HelpSupportView: React.FC<{
             </div>
           )}
         </div>
+      </div>
+
+      {/* Merchant Support Tickets Queue */}
+      <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-5 bx-card space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-[#5B35F5]" />
+            <h3 className="text-sm font-display font-bold text-[#101536] dark:text-white">
+              {lang === 'bn' ? 'মার্চেন্ট সাপোর্ট টিকেট ইনবক্স' : 'Merchant Support Tickets'}
+            </h3>
+            <span className="px-2 py-0.5 rounded-md bg-[#F3F0FF] dark:bg-slate-800 text-[#5B35F5] dark:text-[#A78BFA] text-[11px] font-bold tabular-nums">
+              {tickets.filter((t) => t.status === 'open' || t.status === 'in_progress').length} Open
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(['all', 'open', 'in_progress', 'resolved', 'closed'] as const).map((statusKey) => (
+              <button
+                key={statusKey}
+                type="button"
+                onClick={() => setTicketFilter(statusKey)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize ${
+                  ticketFilter === statusKey
+                    ? 'bg-[#5B35F5] text-white'
+                    : 'bg-[#F8F9FC] dark:bg-slate-950 text-[#7C8499] border border-[#E6E0FF] dark:border-slate-800'
+                }`}
+              >
+                {statusKey.replace('_', ' ')}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => void loadTickets()}
+              className="p-1.5 rounded-lg border border-[#E6E0FF] dark:border-slate-700 text-[#5B35F5]"
+              title="Refresh tickets"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingTickets ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        {feedback && (
+          <div
+            className={`rounded-xl px-3 py-2 text-xs font-medium flex items-center gap-2 ${
+              feedback.ok
+                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                : 'bg-rose-50 text-rose-700 dark:bg-rose-950/30 dark:text-rose-300'
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{feedback.msg}</span>
+          </div>
+        )}
+
+        {loadingTickets && tickets.length === 0 ? (
+          <div className="text-xs text-[#7C8499] py-6 text-center">Loading support tickets...</div>
+        ) : filteredTickets.length === 0 ? (
+          <EmptyState
+            title={lang === 'bn' ? 'কোনো সাপোর্ট টিকেট পাওয়া যায়নি' : 'No support tickets found'}
+            subtitle={
+              lang === 'bn'
+                ? 'মার্চেন্টরা ড্যাশবোর্ডের Settings থেকে সাপোর্ট টিকেট পাঠালে এখানে দেখাবে।'
+                : 'Tickets submitted by merchants from User Settings will appear here.'
+            }
+          />
+        ) : (
+          <div className="space-y-3">
+            {filteredTickets.map((t) => {
+              const isSaving = savingId === t.id;
+              return (
+                <div
+                  key={t.id}
+                  className="rounded-xl border border-[#E6E0FF] dark:border-slate-800 bg-[#F8F9FC]/60 dark:bg-slate-950/60 p-4 space-y-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-display font-bold text-sm text-[#101536] dark:text-white">
+                          {t.subject}
+                        </span>
+                        <StatusBadge status={t.status === 'resolved' || t.status === 'closed' ? 'active' : t.status} label={t.status} />
+                        <span className="px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-[10px] font-semibold uppercase">
+                          {t.category} · {t.priority}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#7C8499]">
+                        {t.business?.name || t.business_id}
+                        {t.business?.email ? ` (${t.business.email})` : ''} · {new Date(t.created_at).toLocaleString()}
+                      </div>
+                    </div>
+
+                    <select
+                      value={draftStatuses[t.id] || t.status}
+                      onChange={(e) =>
+                        setDraftStatuses((prev) => ({ ...prev, [t.id]: e.target.value as TicketStatus }))
+                      }
+                      className="px-2.5 py-1.5 rounded-lg border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold"
+                    >
+                      <option value="open">Open</option>
+                      <option value="in_progress">In Progress</option>
+                      <option value="resolved">Resolved</option>
+                      <option value="closed">Closed</option>
+                    </select>
+                  </div>
+
+                  <p className="text-xs text-[#101536] dark:text-slate-200 bg-white dark:bg-slate-900 border border-[#E6E0FF]/70 dark:border-slate-800 rounded-lg p-3 whitespace-pre-wrap">
+                    {t.message}
+                  </p>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <textarea
+                      rows={2}
+                      placeholder={lang === 'bn' ? 'মার্চেন্টের জন্য অ্যাডমিন উত্তর লিখুন...' : 'Write admin reply to merchant...'}
+                      value={draftReplies[t.id] ?? ''}
+                      onChange={(e) => setDraftReplies((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                      className="flex-1 px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => void handleSaveTicket(t)}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#5B35F5] hover:bg-[#4520D9] text-white font-semibold shrink-0 disabled:opacity-60 self-end sm:self-stretch"
+                    >
+                      {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                      <span>{isSaving ? 'Saving...' : lang === 'bn' ? 'রিপ্লাই সেভ' : 'Save Reply'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

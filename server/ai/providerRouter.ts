@@ -1,5 +1,8 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { decryptSecret, getSupabaseAdmin } from '../config/supabaseConfig.ts';
+import { assertSafeOutboundUrl } from '../services/urlSafety.ts';
+
+export type AiProviderType = 'gemini' | 'openai' | 'deepseek' | 'groq' | 'custom';
 
 export interface AiModelConfig {
   id: string;
@@ -19,7 +22,7 @@ export interface AiModelConfig {
     id: string;
     slug: string;
     name: string;
-    provider_type: 'gemini' | 'openai' | 'deepseek' | 'custom';
+    provider_type: AiProviderType;
     base_url: string;
     api_key_encrypted: string;
     is_active: boolean;
@@ -55,10 +58,18 @@ const DEFAULT_PROVIDER_ROWS = [
     is_active: false,
     priority: 3,
   },
+  {
+    slug: 'groq',
+    name: 'Groq Cloud (Llama 3)',
+    provider_type: 'groq',
+    base_url: 'https://api.groq.com/openai/v1',
+    is_active: false,
+    priority: 4,
+  },
 ] as const;
 
 const DEFAULT_MODEL_BY_TYPE: Record<
-  'gemini' | 'openai' | 'deepseek' | 'custom',
+  AiProviderType,
   Array<{
     model_id: string;
     display_name: string;
@@ -126,6 +137,28 @@ const DEFAULT_MODEL_BY_TYPE: Record<
       max_tokens: 2048,
     },
   ],
+  groq: [
+    {
+      model_id: 'llama-3.3-70b-versatile',
+      display_name: 'Groq Llama 3.3 70B (Ultra Fast)',
+      is_default: false,
+      is_fallback: true,
+      priority: 5,
+      input_cost_per_1m: 0.59,
+      output_cost_per_1m: 0.79,
+      max_tokens: 2048,
+    },
+    {
+      model_id: 'llama-3.1-8b-instant',
+      display_name: 'Groq Llama 3.1 8B Instant',
+      is_default: false,
+      is_fallback: true,
+      priority: 6,
+      input_cost_per_1m: 0.05,
+      output_cost_per_1m: 0.08,
+      max_tokens: 2048,
+    },
+  ],
   custom: [],
 };
 
@@ -138,6 +171,17 @@ export async function ensureDefaultAiProvidersAndModels(): Promise<void> {
     await admin.from('ai_providers').upsert([...DEFAULT_PROVIDER_ROWS], { onConflict: 'slug', ignoreDuplicates: true });
     const refreshed = await admin.from('ai_providers').select('id, slug, provider_type, is_active');
     providers = refreshed.data || [];
+  } else if (!providers.some((p) => p.slug === 'groq')) {
+    const groqRow = DEFAULT_PROVIDER_ROWS.find((r) => r.slug === 'groq');
+    if (groqRow) {
+      try {
+        await admin.from('ai_providers').upsert([groqRow], { onConflict: 'slug', ignoreDuplicates: true });
+      } catch {
+        // Ignore duplicate or pre-migration error
+      }
+      const refreshed = await admin.from('ai_providers').select('id, slug, provider_type, is_active');
+      if (refreshed.data) providers = refreshed.data;
+    }
   }
 
   const { data: existingModels } = await admin.from('ai_models').select('id, provider_id, model_id, is_default');
@@ -148,7 +192,7 @@ export async function ensureDefaultAiProvidersAndModels(): Promise<void> {
   if (models.length === 0) {
     const toInsert: Array<Record<string, unknown>> = [];
     for (const p of providers) {
-      const pType = p.provider_type as 'gemini' | 'openai' | 'deepseek' | 'custom';
+      const pType = p.provider_type as AiProviderType;
       const templates = DEFAULT_MODEL_BY_TYPE[pType] || [];
       for (const tpl of templates) {
         toInsert.push({
@@ -264,7 +308,7 @@ export async function ensureDefaultAiProvidersAndModels(): Promise<void> {
 
 export async function ensureDefaultModelForProvider(provider: {
   id: string;
-  provider_type: 'gemini' | 'openai' | 'deepseek' | 'custom';
+  provider_type: AiProviderType;
   name: string;
 }): Promise<void> {
   const admin = getSupabaseAdmin();
@@ -442,15 +486,18 @@ async function callSingleModel(
     inputTokens = response.usageMetadata?.promptTokenCount || 0;
     outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
   } else {
-    // OpenAI / DeepSeek / Custom OpenAI-compatible API
+    // OpenAI / DeepSeek / Groq / Custom OpenAI-compatible API
     const rawBase = params.overrideBaseUrl?.trim() || model.provider.base_url || '';
-    const baseUrl =
+    const candidateBase =
       rawBase.replace(/\/+$/, '') ||
       (model.provider.provider_type === 'deepseek'
         ? 'https://api.deepseek.com/v1'
+        : model.provider.provider_type === 'groq'
+        ? 'https://api.groq.com/openai/v1'
         : 'https://api.openai.com/v1');
 
-    const res = await fetch(`${baseUrl}/chat/completions`, {
+    const safeBase = (await assertSafeOutboundUrl(candidateBase)).replace(/\/+$/, '');
+    const res = await fetch(`${safeBase}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -592,12 +639,14 @@ export async function testProviderConnection(
     .order('priority', { ascending: true })
     .limit(5);
 
-  const pType = provider.provider_type as 'gemini' | 'openai' | 'deepseek' | 'custom';
+  const pType = provider.provider_type as AiProviderType;
   const defaultCandidates =
     pType === 'gemini'
       ? ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
       : pType === 'deepseek'
       ? ['deepseek-chat']
+      : pType === 'groq'
+      ? ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant']
       : ['gpt-4o-mini'];
 
   const retiredGemini = new Set([

@@ -6,7 +6,7 @@ import {
   testModelConnection,
   testProviderConnection,
 } from '../ai/providerRouter.ts';
-import { checkSchemaStatus } from '../db/migrator.ts';
+import { checkSchemaStatus, getMigrationFiles } from '../db/migrator.ts';
 import { createNotification, writeAuditLog } from '../db/repository.ts';
 import { requireAuth, requireSuperAdmin, type AuthedRequest } from '../middleware/auth.ts';
 import { getMetaOAuthRedirectUri, resolveAppBaseUrl } from '../services/metaService.ts';
@@ -394,7 +394,7 @@ router.patch('/users/:userId', async (req: AuthedRequest, res) => {
     if (full_name !== undefined) payload.full_name = String(full_name).trim();
     if (phone !== undefined) payload.phone = String(phone).trim();
     if (status && ['active', 'inactive', 'suspended'].includes(status)) payload.status = status;
-    if (role && ['super_admin', 'business_owner', 'business_admin', 'business_staff', 'support_staff'].includes(role)) {
+    if (role && ['super_admin', 'business_owner', 'business_admin', 'manager', 'moderator', 'business_staff', 'support_staff'].includes(role)) {
       payload.role = role;
     }
     if (language && ['bn', 'en'].includes(language)) payload.language = language;
@@ -861,7 +861,7 @@ router.patch('/ai/providers/:id', async (req: AuthedRequest, res) => {
     if (cleanKey) {
       await ensureDefaultModelForProvider({
         id: data.id,
-        provider_type: data.provider_type as 'gemini' | 'openai' | 'deepseek' | 'custom',
+        provider_type: data.provider_type as 'gemini' | 'openai' | 'deepseek' | 'groq' | 'custom',
         name: data.name,
       });
     }
@@ -1826,8 +1826,16 @@ router.get('/backup/status', async (_req, res) => {
       admin.from('audit_logs').select('id', { count: 'exact', head: true }),
     ]);
 
+    const allMigrations = getMigrationFiles();
+    const appliedSet = new Set(schemaStatus.appliedMigrations || []);
+    const pendingFiles = appliedSet.has('manual')
+      ? []
+      : allMigrations.filter((m) => !appliedSet.has(m.version));
+
     return res.json({
       schemaStatus,
+      pendingMigrations: pendingFiles.map((f) => f.version),
+      pendingSql: pendingFiles.map((f) => `-- === ${f.version} ===\n${f.sql}`).join('\n\n'),
       tableCounts: {
         profiles: profilesCount || 0,
         businesses: businessesCount || 0,
@@ -1843,6 +1851,58 @@ router.get('/backup/status', async (_req, res) => {
     });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect database health.' });
+  }
+});
+
+// Support Tickets Management (Super Admin)
+router.get('/support-tickets', async (_req, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin
+      .from('support_tickets')
+      .select('*, business:businesses(id, name, email, owner_id)')
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (error) {
+      return res.json({ tickets: [] });
+    }
+    return res.json({ tickets: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load support tickets.' });
+  }
+});
+
+router.patch('/support-tickets/:ticketId', async (req: AuthedRequest, res) => {
+  try {
+    const admin = getSupabaseAdmin();
+    const { status, admin_reply } = req.body as { status?: string; admin_reply?: string };
+    const { data, error } = await admin
+      .from('support_tickets')
+      .update({
+        ...(status ? { status } : {}),
+        ...(admin_reply !== undefined ? { admin_reply: admin_reply.trim() } : {}),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', req.params.ticketId)
+      .select('*, business:businesses(id, owner_id)')
+      .single();
+
+    if (error) return res.status(400).json({ error: error.message });
+
+    if (data?.business_id) {
+      await createNotification({
+        businessId: data.business_id,
+        userId: (data.business as { owner_id?: string } | null)?.owner_id,
+        title: `Support Ticket Updated: ${data.subject}`,
+        body: admin_reply ? admin_reply.trim().slice(0, 140) : `Status changed to ${status || data.status}`,
+        type: 'info',
+        link: 'settings',
+      });
+    }
+
+    return res.json({ ticket: data });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update ticket.' });
   }
 });
 

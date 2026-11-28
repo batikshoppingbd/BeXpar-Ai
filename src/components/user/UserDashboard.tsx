@@ -22,15 +22,22 @@ interface DashboardData {
   stats: {
     totalOrders: number;
     todayOrders: number;
+    newOrders?: number;
     pendingOrders: number;
     confirmedOrders: number;
     processingOrders: number;
+    readyToShipOrders?: number;
+    shippedOrders?: number;
     deliveredOrders: number;
     cancelledOrders: number;
+    returnedOrders?: number;
+    returnRate?: number;
     totalProducts: number;
     lowStockProducts: number;
     totalCustomers: number;
     totalSales: number;
+    totalExpenses?: number;
+    netProfit?: number;
     estimatedProfit: number;
     availableCoins: number;
     totalCoinsUsed?: number;
@@ -60,6 +67,9 @@ interface DashboardData {
     created_at: string;
   }>;
   chartSeries: Array<{ date: string; sales: number; orders: number }>;
+  monthlyChartSeries?: Array<{ month: string; sales: number; orders: number }>;
+  productPerformance?: Array<{ name: string; quantity: number; revenue: number }>;
+  courierPerformance?: Array<{ provider: string; totalParcels: number; delivered: number; returned: number; successRate: number }>;
 }
 
 interface UserDashboardProps {
@@ -71,6 +81,7 @@ interface UserDashboardProps {
 
 export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile, lang, onNavigate }) => {
   const [range, setRange] = useState<'today' | '7d' | '30d' | 'month' | 'custom'>('30d');
+  const [chartMode, setChartMode] = useState<'daily' | 'monthly'>('daily');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [data, setData] = useState<DashboardData | null>(null);
@@ -104,7 +115,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile,
   }, [business.id, range, customStart, customEnd]);
 
   const s = data?.stats;
-  const maxSales = Math.max(1, ...(data?.chartSeries || []).map((c) => c.sales));
+  const activeChartPoints =
+    chartMode === 'monthly' && data?.monthlyChartSeries?.length
+      ? data.monthlyChartSeries.map((m) => ({ label: m.month, sales: m.sales, orders: m.orders }))
+      : (data?.chartSeries || []).map((c) => ({ label: c.date.slice(5), sales: c.sales, orders: c.orders }));
+  const maxSales = Math.max(1, ...activeChartPoints.map((c) => c.sales));
 
   // AI Usage Donut math (using real database wallet balance + used coins)
   const availableCoins = Number(s?.availableCoins || 0);
@@ -209,10 +224,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile,
             {loading ? '...' : formatMoney(s?.totalSales || 0)}
           </div>
           <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {t(lang, 'estimatedProfit')}:{' '}
+            {t(lang, 'netProfit')}:{' '}
             <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-              {formatMoney(s?.estimatedProfit || 0)}
-            </span>
+              {formatMoney(s?.netProfit ?? s?.estimatedProfit ?? 0)}
+            </span>{' '}
+            · {t(lang, 'totalExpenses')}: {formatMoney(s?.totalExpenses || 0)}
           </div>
         </div>
 
@@ -227,7 +243,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile,
             {loading ? '...' : s?.totalOrders || 0}
           </div>
           <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {t(lang, 'todayOrders')}: {s?.todayOrders || 0} · {t(lang, 'pendingOrders')}: {s?.pendingOrders || 0}
+            {t(lang, 'todayOrders')}: {s?.todayOrders || 0} · {t(lang, 'returnRate')}: {s?.returnRate || 0}%
           </div>
         </div>
 
@@ -279,17 +295,19 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile,
             <ArrowUpRight className="w-3.5 h-3.5" />
           </button>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E6E0FF] dark:divide-slate-800">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E6E0FF] dark:divide-slate-800">
           {[
-            [t(lang, 'pendingOrders'), s?.pendingOrders || 0, 'text-amber-600 dark:text-amber-400'],
+            [t(lang, 'newOrders'), (s?.newOrders || 0) + (s?.pendingOrders || 0), 'text-amber-600 dark:text-amber-400'],
             [t(lang, 'confirmedOrders'), s?.confirmedOrders || 0, 'text-[#5B35F5] dark:text-[#A78BFA]'],
-            [lang === 'bn' ? 'প্রসেসিং' : 'Processing', s?.processingOrders || 0, 'text-blue-600 dark:text-blue-400'],
+            [lang === 'bn' ? 'প্যাকিং/প্রসেসিং' : 'Processing', (s?.processingOrders || 0) + (s?.readyToShipOrders || 0), 'text-blue-600 dark:text-blue-400'],
+            [t(lang, 'shippedOrders'), s?.shippedOrders || 0, 'text-indigo-600 dark:text-indigo-400'],
             [t(lang, 'deliveredOrders'), s?.deliveredOrders || 0, 'text-emerald-600 dark:text-emerald-400'],
             [t(lang, 'cancelledOrders'), s?.cancelledOrders || 0, 'text-rose-600 dark:text-rose-400'],
+            [t(lang, 'returnedOrders'), s?.returnedOrders || 0, 'text-orange-600 dark:text-orange-400'],
           ].map(([label, val, color]) => (
-            <div key={String(label)} className="pt-2.5 sm:pt-0 sm:px-4 first:pl-0">
-              <div className="text-xs text-slate-500 dark:text-slate-400">{label}</div>
-              <div className={`mt-1 text-2xl font-display font-bold tabular-nums ${color}`}>{val}</div>
+            <div key={String(label)} className="pt-2.5 sm:pt-0 sm:px-3 first:pl-0">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{label}</div>
+              <div className={`mt-1 text-xl font-display font-bold tabular-nums ${color}`}>{val}</div>
             </div>
           ))}
         </div>
@@ -298,44 +316,68 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile,
       {/* Sales Analytics Bar Chart + AI Usage Overview Donut Chart */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-6 bx-card flex flex-col justify-between">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <div>
               <h2 className="text-sm font-display font-bold text-slate-900 dark:text-white">
                 {lang === 'bn' ? 'সেলস এবং অর্ডার অ্যানালিটিক্স' : 'Sales & Order Analytics'}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {lang === 'bn' ? 'দৈনিক বিক্রির প্রবণতা' : 'Daily revenue trend across selected range'}
+                {chartMode === 'monthly'
+                  ? lang === 'bn'
+                    ? 'মাসভিত্তিক বিক্রির সারসংক্ষেপ'
+                    : 'Monthly revenue overview'
+                  : lang === 'bn'
+                  ? 'দৈনিক বিক্রির প্রবণতা'
+                  : 'Daily revenue trend across selected range'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('analytics')}
-              className="text-xs font-semibold text-[#5B35F5] dark:text-[#A78BFA] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <span>{lang === 'bn' ? 'পূর্ণ রিপোর্ট' : 'Full Report'}</span>
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-2">
+              <div className="inline-flex p-0.5 rounded-lg bg-[#F3F0FF] dark:bg-slate-950 border border-[#E6E0FF] dark:border-slate-800 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setChartMode('daily')}
+                  className={`px-2.5 py-1 rounded-md ${chartMode === 'daily' ? 'bg-white dark:bg-slate-800 text-[#5B35F5]' : 'text-slate-500'}`}
+                >
+                  {lang === 'bn' ? 'দৈনিক' : 'Daily'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartMode('monthly')}
+                  className={`px-2.5 py-1 rounded-md ${chartMode === 'monthly' ? 'bg-white dark:bg-slate-800 text-[#5B35F5]' : 'text-slate-500'}`}
+                >
+                  {lang === 'bn' ? 'মাসিক' : 'Monthly'}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('analytics')}
+                className="text-xs font-semibold text-[#5B35F5] dark:text-[#A78BFA] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>{lang === 'bn' ? 'পূর্ণ রিপোর্ট' : 'Full Report'}</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
-          {!data?.chartSeries?.length ? (
+          {!activeChartPoints.length ? (
             <div className="h-52 flex items-center justify-center text-sm text-slate-400 border border-dashed border-[#E6E0FF] dark:border-slate-800 rounded-xl bg-[#F3F0FF]/40 dark:bg-slate-950/40">
               {lang === 'bn' ? 'নির্বাচিত সময়ে কোনো অর্ডার পাওয়া যায়নি' : 'No order records in selected date range'}
             </div>
           ) : (
             <div className="h-52 flex items-end gap-2.5 pt-4">
-              {data.chartSeries.map((pt) => {
+              {activeChartPoints.map((pt) => {
                 const heightPct = Math.max(8, Math.round((pt.sales / maxSales) * 100));
                 return (
-                  <div key={pt.date} className="flex-1 flex flex-col items-center gap-2 group">
+                  <div key={pt.label} className="flex-1 flex flex-col items-center gap-2 group">
                     <div className="w-full flex items-end justify-center h-40">
                       <div
                         style={{ height: `${heightPct}%` }}
-                        title={`${pt.date}: ${formatMoney(pt.sales)} (${pt.orders} orders)`}
+                        title={`${pt.label}: ${formatMoney(pt.sales)} (${pt.orders} orders)`}
                         className="w-full max-w-[34px] rounded-t-xl bg-gradient-to-t from-[#5B35F5] to-[#8B5CF6] opacity-90 group-hover:opacity-100 transition-all shadow-sm shadow-[#5B35F5]/20"
                       />
                     </div>
                     <span className="text-[10px] font-mono text-slate-400 truncate max-w-full">
-                      {pt.date.slice(5)}
+                      {pt.label}
                     </span>
                   </div>
                 );
@@ -638,6 +680,67 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ business, profile,
                     <div className="text-[11px] capitalize text-slate-500 dark:text-slate-400">{o.order_status}</div>
                   </div>
                 </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+      {/* Top Products & Courier Delivery Performance */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-6 bx-card">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-display font-bold text-slate-900 dark:text-white">
+              {lang === 'bn' ? 'সেরা বিক্রিত পণ্য' : 'Product Performance'}
+            </h2>
+            <button type="button" onClick={() => onNavigate('products')} className="text-xs font-semibold text-[#5B35F5] hover:underline">
+              {lang === 'bn' ? 'পণ্য দেখুন' : 'View Products'}
+            </button>
+          </div>
+          {!data?.productPerformance?.length ? (
+            <p className="text-xs text-slate-400 py-6 text-center">
+              {lang === 'bn' ? 'এই সময়ে কোনো পণ্যের বিক্রি নেই।' : 'No product sales recorded in selected range.'}
+            </p>
+          ) : (
+            <div className="divide-y divide-[#E6E0FF]/60 dark:divide-slate-800 text-xs">
+              {data.productPerformance.slice(0, 5).map((p) => (
+                <div key={p.name} className="py-2.5 flex items-center justify-between">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100 truncate pr-3">{p.name}</span>
+                  <span className="font-mono tabular-nums shrink-0">
+                    {p.quantity} pcs · <strong className="text-[#5B35F5] dark:text-[#A78BFA]">{formatMoney(p.revenue)}</strong>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-[#E6E0FF] dark:border-slate-800 rounded-2xl p-6 bx-card">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-display font-bold text-slate-900 dark:text-white">
+              {lang === 'bn' ? 'কুরিয়ার ডেলিভারি পারফরম্যান্স' : 'Courier Delivery Performance'}
+            </h2>
+            <button type="button" onClick={() => onNavigate('integrations')} className="text-xs font-semibold text-[#5B35F5] hover:underline">
+              {lang === 'bn' ? 'কুরিয়ার সেটিংস' : 'Courier Setup'}
+            </button>
+          </div>
+          {!data?.courierPerformance?.length ? (
+            <p className="text-xs text-slate-400 py-6 text-center">
+              {lang === 'bn' ? 'এখনো কোনো কুরিয়ার পার্সেল বুকিং হয়নি।' : 'No courier parcels booked yet.'}
+            </p>
+          ) : (
+            <div className="divide-y divide-[#E6E0FF]/60 dark:divide-slate-800 text-xs">
+              {data.courierPerformance.map((cp) => (
+                <div key={cp.provider} className="py-2.5 flex items-center justify-between">
+                  <span className="uppercase font-bold text-slate-800 dark:text-slate-100">{cp.provider}</span>
+                  <div className="flex items-center gap-3 font-mono tabular-nums">
+                    <span>Total: {cp.totalParcels}</span>
+                    <span className="text-emerald-600">Del: {cp.delivered}</span>
+                    <span className="text-rose-600">Ret: {cp.returned}</span>
+                    <span className="px-2 py-0.5 rounded-full bg-[#F3F0FF] dark:bg-slate-800 text-[#5B35F5] font-bold">
+                      {cp.successRate}%
+                    </span>
+                  </div>
+                </div>
               ))}
             </div>
           )}

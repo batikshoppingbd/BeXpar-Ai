@@ -1,6 +1,7 @@
 import { decryptSecret, encryptSecret, getSupabaseAdmin } from '../config/supabaseConfig.ts';
+import { assertSafeOutboundUrl } from './urlSafety.ts';
 
-export type CourierProvider = 'steadfast' | 'pathao';
+export type CourierProvider = 'steadfast' | 'pathao' | 'redx' | 'carrybee';
 
 export interface SafeCourierAccount {
   id: string;
@@ -9,6 +10,7 @@ export interface SafeCourierAccount {
   client_id: string;
   username: string;
   store_id: string;
+  api_url?: string;
   is_sandbox: boolean;
   is_active: boolean;
   is_default: boolean;
@@ -51,7 +53,7 @@ async function getFallbackDefaultCourier(businessId: string): Promise<CourierPro
       ? data.order_collection_rules
       : {}) as Record<string, unknown>;
     const val = String(rules.default_courier || '');
-    return val === 'steadfast' || val === 'pathao' ? val : null;
+    return val === 'steadfast' || val === 'pathao' || val === 'redx' || val === 'carrybee' ? val : null;
   } catch {
     return null;
   }
@@ -94,6 +96,7 @@ function toSafeCourierAccount(row: Record<string, unknown>, fallbackDefault?: Co
     client_id: String(row.client_id || ''),
     username: String(row.username || ''),
     store_id: String(row.store_id || ''),
+    api_url: String(row.api_url || ''),
     is_sandbox: Boolean(row.is_sandbox),
     is_active: Boolean(row.is_active),
     is_default: isDefault,
@@ -163,8 +166,8 @@ export async function saveBusinessCourierAccount(
 ): Promise<{ account: SafeCourierAccount; defaultProvider: CourierProvider | null }> {
   const admin = getSupabaseAdmin();
   const prov = String(input.provider || '').trim() as CourierProvider;
-  if (prov !== 'steadfast' && prov !== 'pathao') {
-    throw new Error('Valid courier provider (steadfast or pathao) is required.');
+  if (!['steadfast', 'pathao', 'redx', 'carrybee'].includes(prov)) {
+    throw new Error('Valid courier provider (steadfast, pathao, redx, or carrybee) is required.');
   }
 
   const { data: existing } = await admin
@@ -185,6 +188,18 @@ export async function saveBusinessCourierAccount(
     if (!hasKey || !hasSec) {
       throw new Error('Steadfast API Key and Secret Key are required.');
     }
+  } else if (prov === 'redx') {
+    const hasToken = Boolean(String(input.api_key || '').trim() || existing?.api_key_encrypted);
+    if (!hasToken) {
+      throw new Error('RedX Bearer Access Token is required.');
+    }
+  } else if (prov === 'carrybee') {
+    const cid = input.client_id !== undefined ? String(input.client_id || '').trim() : String(existing?.client_id || '');
+    const csec = Boolean(String(input.client_secret || '').trim() || existing?.client_secret_encrypted);
+    const store = input.store_id !== undefined ? String(input.store_id || '').trim() : String(existing?.store_id || '');
+    if (!cid || !csec || !store) {
+      throw new Error('Carrybee Client ID, Client Secret, and Store ID are required.');
+    }
   } else {
     const cid = input.client_id !== undefined ? String(input.client_id || '').trim() : String(existing?.client_id || '');
     const csec = Boolean(String(input.client_secret || '').trim() || existing?.client_secret_encrypted);
@@ -196,6 +211,13 @@ export async function saveBusinessCourierAccount(
     }
   }
 
+  const labelByProvider: Record<CourierProvider, string> = {
+    steadfast: 'Steadfast Courier',
+    pathao: 'Pathao Courier',
+    redx: 'RedX Courier',
+    carrybee: 'Carrybee Courier',
+  };
+
   const nextActive = input.is_active !== undefined ? Boolean(input.is_active) : existing ? Boolean(existing.is_active) : true;
   const shouldBeDefault =
     input.is_default === true ||
@@ -205,11 +227,14 @@ export async function saveBusinessCourierAccount(
   const basePayload: Record<string, unknown> = {
     business_id: businessId,
     provider: prov,
-    label: input.label ? String(input.label).trim() : prov === 'steadfast' ? 'Steadfast Courier' : 'Pathao Courier',
+    label: input.label ? String(input.label).trim() : labelByProvider[prov],
     is_sandbox: input.is_sandbox !== undefined ? Boolean(input.is_sandbox) : Boolean(existing?.is_sandbox),
     is_active: nextActive,
     updated_at: nowIso,
   };
+  if (typeof input.api_url === 'string' && input.api_url.trim()) {
+    basePayload.api_url = await assertSafeOutboundUrl(input.api_url.trim());
+  }
 
   if (typeof input.api_key === 'string' && input.api_key.trim()) {
     basePayload.api_key_encrypted = encryptSecret(input.api_key.trim());
@@ -304,11 +329,13 @@ export async function revealBusinessCourierCredentials(
   const fallbackDefault = account.is_default === undefined ? await getFallbackDefaultCourier(businessId) : null;
   const isDefault = account.is_default !== undefined ? Boolean(account.is_default) : fallbackDefault === provider;
 
-  if (provider === 'steadfast') {
+  if (provider === 'steadfast' || provider === 'redx') {
     return {
-      provider: 'steadfast',
+      provider,
       api_key: decryptSecret(String(account.api_key_encrypted || '')),
-      secret_key: decryptSecret(String(account.secret_key_encrypted || '')),
+      secret_key: provider === 'steadfast' ? decryptSecret(String(account.secret_key_encrypted || '')) : undefined,
+      store_id: String(account.store_id || ''),
+      is_sandbox: Boolean(account.is_sandbox),
       is_active: Boolean(account.is_active),
       is_default: isDefault,
       updated_at: String(account.updated_at || ''),
@@ -316,7 +343,7 @@ export async function revealBusinessCourierCredentials(
   }
 
   return {
-    provider: 'pathao',
+    provider,
     client_id: String(account.client_id || ''),
     client_secret: decryptSecret(String(account.client_secret_encrypted || '')),
     username: String(account.username || ''),
@@ -571,7 +598,7 @@ export async function bookCourierParcel(params: {
   businessId: string;
   orderId: string;
   orderNumber?: string;
-  provider?: 'steadfast' | 'pathao';
+  provider?: CourierProvider;
   recipientName: string;
   recipientPhone: string;
   recipientAddress: string;
@@ -579,8 +606,9 @@ export async function bookCourierParcel(params: {
   note?: string;
   cityId?: number;
   zoneId?: number;
+  areaName?: string;
   itemWeight?: number;
-}): Promise<{ trackingId: string; consignmentId: string; status: string; provider: 'steadfast' | 'pathao'; shipment: unknown; raw: unknown }> {
+}): Promise<{ trackingId: string; consignmentId: string; status: string; provider: CourierProvider; shipment: unknown; raw: unknown }> {
   const admin = getSupabaseAdmin();
 
   let targetProvider = params.provider;
@@ -589,7 +617,7 @@ export async function bookCourierParcel(params: {
     targetProvider = overview.defaultProvider || undefined;
   }
   if (!targetProvider) {
-    throw new Error('No active courier account configured. Please connect Steadfast or Pathao in Courier Settings.');
+    throw new Error('No active courier account configured. Please connect Steadfast, Pathao, RedX, or Carrybee in Courier Settings.');
   }
 
   const { data: account, error: accErr } = await admin
@@ -723,6 +751,92 @@ export async function bookCourierParcel(params: {
     consignmentId = String(orderJson.data.consignment_id);
     parcelStatus = orderJson.data.order_status || 'Pending';
     rawResponse = orderJson as unknown as Record<string, unknown>;
+  } else if (targetProvider === 'redx') {
+    const token = decryptSecret(account.api_key_encrypted || '');
+    if (!token) {
+      throw new Error('RedX Bearer Access Token is required.');
+    }
+    const baseUrl = account.is_sandbox ? 'https://sandbox.redx.com.bd/v1.0.0-beta' : 'https://openapi.redx.com.bd/v1.0.0-beta';
+    const areaIdNum = Number(account.store_id || 1) || 1;
+    const res = await fetch(`${baseUrl}/parcel`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'API-ACCESS-TOKEN': `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        customer_name: params.recipientName,
+        customer_phone: normalizeBdPhone(params.recipientPhone) || params.recipientPhone,
+        delivery_area: params.areaName || 'Dhaka',
+        delivery_area_id: areaIdNum,
+        customer_address: params.recipientAddress,
+        merchant_invoice_id: (params.orderNumber || params.orderId).slice(0, 30),
+        cash_collection_amount: Math.round(params.codAmount),
+        parcel_weight: Math.round((params.itemWeight || 0.5) * 1000),
+        instruction: params.note || '',
+        value: Math.round(params.codAmount),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { tracking_id?: string; message?: string; error?: string };
+    if (!res.ok || !data.tracking_id) {
+      throw new Error(data.message || data.error || `RedX booking failed (HTTP ${res.status}).`);
+    }
+    trackingId = String(data.tracking_id);
+    consignmentId = String(data.tracking_id);
+    parcelStatus = 'pickup-pending';
+    rawResponse = data as unknown as Record<string, unknown>;
+  } else if (targetProvider === 'carrybee') {
+    const clientId = String(account.client_id || '');
+    const clientSecret = decryptSecret(account.client_secret_encrypted || '');
+    const clientContext = String(account.username || account.store_id || '');
+    const storeId = String(account.store_id || '');
+    if (!clientId || !clientSecret || !storeId) {
+      throw new Error('Carrybee Client ID, Client Secret, and Store ID are required.');
+    }
+    const configuredBase = String(account.api_url || '').trim();
+    const baseUrl = configuredBase
+      ? (await assertSafeOutboundUrl(configuredBase)).replace(/\/+$/, '')
+      : account.is_sandbox
+      ? 'https://stage-sandbox.carrybee.com'
+      : 'https://developers.carrybee.com';
+
+    const orderRes = await fetch(`${baseUrl}/api/v2/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'Client-ID': clientId,
+        'Client-Secret': clientSecret,
+        'Client-Context': clientContext,
+      },
+      body: JSON.stringify({
+        store_id: storeId,
+        merchant_order_id: (params.orderNumber || params.orderId).slice(0, 30),
+        delivery_type: 1,
+        product_type: 1,
+        recipient_name: params.recipientName,
+        recipient_phone: normalizeBdPhone(params.recipientPhone) || params.recipientPhone,
+        recipient_address: params.recipientAddress,
+        city_id: params.cityId || 14,
+        zone_id: params.zoneId || 1,
+        item_weight: Math.round((params.itemWeight || 0.5) * 1000),
+        collectable_amount: Math.round(params.codAmount),
+        special_instruction: params.note || '',
+      }),
+    });
+    const orderJson = (await orderRes.json().catch(() => ({}))) as {
+      data?: { order?: { consignment_id?: string; transfer_status?: string }; consignment_id?: string };
+      message?: string;
+    };
+    const cid = orderJson.data?.order?.consignment_id || orderJson.data?.consignment_id;
+    if (!orderRes.ok || !cid) {
+      throw new Error(orderJson.message || `Carrybee booking failed (HTTP ${orderRes.status}).`);
+    }
+    trackingId = String(cid);
+    consignmentId = String(cid);
+    parcelStatus = orderJson.data?.order?.transfer_status || 'Pending';
+    rawResponse = orderJson as unknown as Record<string, unknown>;
   }
 
   const { data: shipment, error: shipErr } = await admin
@@ -838,6 +952,44 @@ export async function refreshCourierTracking(businessId: string, shipmentId: str
         rawPayload = infoJson as unknown as Record<string, unknown>;
       }
     }
+  } else if (shipment.provider === 'redx') {
+    const token = decryptSecret(String(acc.api_key_encrypted || ''));
+    const baseUrl = acc.is_sandbox ? 'https://sandbox.redx.com.bd/v1.0.0-beta' : 'https://openapi.redx.com.bd/v1.0.0-beta';
+    if (token) {
+      const infoRes = await fetch(`${baseUrl}/parcel/info/${encodeURIComponent(String(shipment.tracking_id))}`, {
+        headers: { 'API-ACCESS-TOKEN': `Bearer ${token}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(5000),
+      });
+      const infoJson = (await infoRes.json().catch(() => ({}))) as { parcel?: { status?: string } };
+      if (infoRes.ok && infoJson.parcel?.status) {
+        latestStatus = infoJson.parcel.status;
+        rawPayload = infoJson as unknown as Record<string, unknown>;
+      }
+    }
+  } else if (shipment.provider === 'carrybee') {
+    const clientId = String(acc.client_id || '');
+    const clientSecret = decryptSecret(String(acc.client_secret_encrypted || ''));
+    const clientContext = String(acc.username || acc.store_id || '');
+    const configuredBase = String(acc.api_url || '').trim();
+    const baseUrl = configuredBase
+      ? (await assertSafeOutboundUrl(configuredBase)).replace(/\/+$/, '')
+      : acc.is_sandbox
+      ? 'https://stage-sandbox.carrybee.com'
+      : 'https://developers.carrybee.com';
+    const infoRes = await fetch(`${baseUrl}/api/v2/orders/${encodeURIComponent(String(shipment.consignment_id || shipment.tracking_id))}/details`, {
+      headers: {
+        'Client-ID': clientId,
+        'Client-Secret': clientSecret,
+        'Client-Context': clientContext,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    const infoJson = (await infoRes.json().catch(() => ({}))) as { data?: { transfer_status?: string } };
+    if (infoRes.ok && infoJson.data?.transfer_status) {
+      latestStatus = infoJson.data.transfer_status;
+      rawPayload = infoJson as unknown as Record<string, unknown>;
+    }
   }
 
   const nowIso = new Date().toISOString();
@@ -923,7 +1075,7 @@ export async function syncActiveShipmentsForBusiness(businessId: string) {
   return { synced: results.length, results };
 }
 
-export async function testCourierConnection(businessId: string, provider: 'steadfast' | 'pathao') {
+export async function testCourierConnection(businessId: string, provider: CourierProvider) {
   const admin = getSupabaseAdmin();
   const { data: account, error } = await admin
     .from('courier_accounts')
@@ -964,6 +1116,55 @@ export async function testCourierConnection(businessId: string, provider: 'stead
     };
   }
 
+  if (provider === 'redx') {
+    const token = decryptSecret(String(account.api_key_encrypted || ''));
+    if (!token) throw new Error('RedX Bearer Access Token is required.');
+    const baseUrl = account.is_sandbox ? 'https://sandbox.redx.com.bd/v1.0.0-beta' : 'https://openapi.redx.com.bd/v1.0.0-beta';
+    const res = await fetch(`${baseUrl}/pickup/stores`, {
+      headers: { 'API-ACCESS-TOKEN': `Bearer ${token}`, Accept: 'application/json' },
+    });
+    const json = (await res.json().catch(() => ({}))) as { pickup_stores?: Array<{ id?: number; name?: string }>; message?: string };
+    if (!res.ok) {
+      throw new Error(json.message || `RedX verification failed (HTTP ${res.status}).`);
+    }
+    const storeCount = Array.isArray(json.pickup_stores) ? json.pickup_stores.length : 0;
+    return {
+      ok: true,
+      provider: 'redx',
+      message: `RedX connected! Found ${storeCount} pickup store(s).`,
+    };
+  }
+
+  if (provider === 'carrybee') {
+    const clientId = String(account.client_id || '');
+    const clientSecret = decryptSecret(String(account.client_secret_encrypted || ''));
+    const clientContext = String(account.username || account.store_id || '');
+    if (!clientId || !clientSecret) throw new Error('Carrybee Client ID and Client Secret are required.');
+    const configuredBase = String(account.api_url || '').trim();
+    const baseUrl = configuredBase
+      ? (await assertSafeOutboundUrl(configuredBase)).replace(/\/+$/, '')
+      : account.is_sandbox
+      ? 'https://stage-sandbox.carrybee.com'
+      : 'https://developers.carrybee.com';
+    const res = await fetch(`${baseUrl}/api/v2/stores`, {
+      headers: {
+        'Client-ID': clientId,
+        'Client-Secret': clientSecret,
+        'Client-Context': clientContext,
+        Accept: 'application/json',
+      },
+    });
+    const json = (await res.json().catch(() => ({}))) as { data?: { stores?: unknown[] }; message?: string };
+    if (!res.ok) {
+      throw new Error(json.message || `Carrybee verification failed (HTTP ${res.status}).`);
+    }
+    return {
+      ok: true,
+      provider: 'carrybee',
+      message: `Carrybee ${account.is_sandbox ? 'Sandbox' : 'Live'} API verified successfully!`,
+    };
+  }
+
   const clientId = String(account.client_id || '');
   const clientSecret = decryptSecret(String(account.client_secret_encrypted || ''));
   const username = String(account.username || '');
@@ -993,4 +1194,92 @@ export async function testCourierConnection(businessId: string, provider: 'stead
     provider: 'pathao',
     message: `Pathao ${account.is_sandbox ? 'Sandbox' : 'Live'} token verified successfully!`,
   };
+}
+
+export async function bulkBookCourierParcels(
+  businessId: string,
+  orderIds: string[],
+  provider?: CourierProvider
+) {
+  const admin = getSupabaseAdmin();
+  const { data: orders } = await admin
+    .from('orders')
+    .select('*')
+    .eq('business_id', businessId)
+    .in('id', orderIds);
+
+  const succeeded: Array<{ orderId: string; orderNumber: string; trackingId: string; provider: string }> = [];
+  const failed: Array<{ orderId: string; orderNumber: string; error: string }> = [];
+
+  for (const order of orders || []) {
+    try {
+      const res = await bookCourierParcel({
+        businessId,
+        orderId: order.id,
+        orderNumber: order.order_number,
+        provider,
+        recipientName: order.customer_name,
+        recipientPhone: order.customer_phone,
+        recipientAddress: [order.customer_address, order.thana, order.district].filter(Boolean).join(', '),
+        codAmount: order.payment_status === 'paid' ? 0 : Math.max(0, Number(order.total_amount) - Number(order.advance_payment || 0)),
+        note: order.notes || '',
+      });
+      succeeded.push({
+        orderId: order.id,
+        orderNumber: order.order_number,
+        trackingId: res.trackingId,
+        provider: res.provider,
+      });
+    } catch (err) {
+      failed.push({
+        orderId: order.id,
+        orderNumber: order.order_number,
+        error: err instanceof Error ? err.message : 'Booking failed',
+      });
+    }
+  }
+
+  return { succeeded, failed };
+}
+
+export async function getCourierPerformanceMetrics(businessId: string) {
+  const admin = getSupabaseAdmin();
+  const { data: shipments } = await admin
+    .from('courier_shipments')
+    .select('provider, parcel_status, cod_amount')
+    .eq('business_id', businessId);
+
+  const byProv = new Map<
+    string,
+    { provider: string; totalParcels: number; delivered: number; shipped: number; returned: number; cancelled: number; totalCod: number }
+  >();
+
+  for (const s of shipments || []) {
+    const key = String(s.provider || 'unknown');
+    const cur = byProv.get(key) || {
+      provider: key,
+      totalParcels: 0,
+      delivered: 0,
+      shipped: 0,
+      returned: 0,
+      cancelled: 0,
+      totalCod: 0,
+    };
+    cur.totalParcels += 1;
+    cur.totalCod += Number(s.cod_amount || 0);
+    const mapped = mapCourierStatusToOrderStatus(String(s.parcel_status || ''));
+    if (mapped === 'delivered') cur.delivered += 1;
+    else if (mapped === 'returned') cur.returned += 1;
+    else if (mapped === 'cancelled') cur.cancelled += 1;
+    else cur.shipped += 1;
+    byProv.set(key, cur);
+  }
+
+  return Array.from(byProv.values()).map((r) => {
+    const completed = r.delivered + r.returned + r.cancelled;
+    return {
+      ...r,
+      deliverySuccessRate: completed > 0 ? Math.round((r.delivered / completed) * 100) : r.totalParcels > 0 ? 100 : 0,
+    };
+  });
 }

@@ -32,7 +32,7 @@ export const AiProvidersView: React.FC<{
   const [newProvider, setNewProvider] = useState({
     slug: '',
     name: '',
-    provider_type: 'custom' as 'gemini' | 'openai' | 'deepseek' | 'custom',
+    provider_type: 'custom' as 'gemini' | 'openai' | 'deepseek' | 'groq' | 'custom',
     base_url: '',
     api_key: '',
     priority: 4,
@@ -656,7 +656,7 @@ export const AiProvidersView: React.FC<{
                 onChange={(e) =>
                   setNewProvider({
                     ...newProvider,
-                    provider_type: e.target.value as 'gemini' | 'openai' | 'deepseek' | 'custom',
+                    provider_type: e.target.value as 'gemini' | 'openai' | 'deepseek' | 'groq' | 'custom',
                   })
                 }
                 className="w-full px-3 py-2 rounded-xl border border-[#E6E0FF] dark:border-slate-700 bg-white dark:bg-slate-950"
@@ -664,6 +664,7 @@ export const AiProvidersView: React.FC<{
                 <option value="gemini">Google Gemini</option>
                 <option value="openai">OpenAI Compatible</option>
                 <option value="deepseek">DeepSeek</option>
+                <option value="groq">Groq Cloud (Llama 3)</option>
                 <option value="custom">Custom OpenAI Endpoint</option>
               </select>
             </div>

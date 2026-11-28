@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Database, Download, HardDrive, Info, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronUp, Copy, Database, Download, HardDrive, Info, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../../../lib/api';
 import type { Lang } from '../../../i18n/translations';
 import { StatusBadge } from '../ui/AdminPrimitives';
@@ -10,6 +10,8 @@ interface BackupStatusPayload {
     schemaReady: boolean;
     appliedMigrations: string[];
   };
+  pendingMigrations?: string[];
+  pendingSql?: string;
   tableCounts: Record<string, number>;
   automatedBackupSupported: boolean;
   checkedAt: string;
@@ -23,6 +25,7 @@ export const BackupRestoreView: React.FC<{
   const [status, setStatus] = useState<BackupStatusPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [showPendingSql, setShowPendingSql] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -127,6 +130,55 @@ export const BackupRestoreView: React.FC<{
               ))}
             </div>
           </div>
+
+          {(status?.pendingMigrations || []).length > 0 && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 p-3 space-y-2">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>Pending Migrations</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(status?.pendingMigrations || []).map((m) => (
+                  <span
+                    key={m}
+                    className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 font-mono text-[11px]"
+                  >
+                    {m}
+                  </span>
+                ))}
+              </div>
+              {status?.pendingSql && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(status.pendingSql || '');
+                        onNotify(lang === 'bn' ? 'Pending SQL কপি হয়েছে। Supabase SQL Editor-এ Run করুন।' : 'Pending SQL copied to clipboard.');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy Migration SQL</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPendingSql((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-[11px] font-semibold"
+                    >
+                      {showPendingSql ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      <span>{showPendingSql ? 'Hide SQL' : 'Preview SQL'}</span>
+                    </button>
+                  </div>
+                  {showPendingSql && (
+                    <pre className="max-h-56 overflow-auto rounded-lg bg-slate-950 text-slate-100 p-2.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap">
+                      {status.pendingSql}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Live Table Row Counts */}
